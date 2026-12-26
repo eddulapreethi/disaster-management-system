@@ -5,7 +5,7 @@ from pydantic import BaseModel, ConfigDict, computed_field, field_serializer
 
 from app.utils.utc_timestamps import utc_isoformat
 
-ReadinessStatus = Literal["READY", "STALE", "UNAVAILABLE", "ERROR", "NOT_READY"]
+ReadinessStatus = Literal["READY", "STALE", "UNAVAILABLE", "TIMEOUT", "ERROR", "NOT_READY"]
 
 
 class HydrologicalObservationRead(BaseModel):
@@ -47,6 +47,7 @@ class HydrologySourceStatus(BaseModel):
     last_observation: datetime | None
     observation_fetched_at: datetime | None = None
     observation_age_seconds: int | None
+    last_checked: datetime | None = None
     last_fetch: datetime | None
     station_id: str | None
     station_id_is_internal: bool = True
@@ -72,7 +73,7 @@ class HydrologySourceStatus(BaseModel):
     newer_observation_found: bool
     latest_error: str | None
 
-    @field_serializer("last_observation", "observation_fetched_at", "last_fetch", when_used="json")
+    @field_serializer("last_observation", "observation_fetched_at", "last_checked", "last_fetch", when_used="json")
     def serialize_utc_timestamp(self, value: datetime | None) -> str | None:
         return utc_isoformat(value)
 
@@ -84,6 +85,7 @@ class HydrologyStatusResponse(BaseModel):
     stale_after_hours: int
     sources: list[HydrologySourceStatus]
     message: str
+    checked_at: datetime | None = None
 
 
 class DataReadinessResponse(BaseModel):

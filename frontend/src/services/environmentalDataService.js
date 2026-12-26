@@ -131,7 +131,7 @@ export function getEnvironmentalDataNextOffset(data) {
   return nextOffset <= 10000 ? nextOffset : null
 }
 
-export async function fetchEnvironmentalData(location, { offset = 0, ...options } = {}) {
+export async function fetchEnvironmentalData(location, { offset = 0, category, ...options } = {}) {
   const selectedLocation = normalizeLocation(location)
   const query = new URLSearchParams({
     latitude: String(selectedLocation.latitude),
@@ -140,6 +140,7 @@ export async function fetchEnvironmentalData(location, { offset = 0, ...options 
     limit: '100',
     offset: String(offset),
   })
+  if (category) query.set('category', category)
   const result = await apiGet(`/environmental-data?${query}`, options)
   return validateEnvironmentalDataPage(result, offset)
 }

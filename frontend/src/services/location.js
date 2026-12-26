@@ -22,6 +22,8 @@ export function normalizeLocation(location) {
     ? location.name.trim()
     : null
   const admin1 = location.admin1 || location.region || null
+  const featureCode = location.feature_code || location.provider_metadata?.feature_code || null
+  const countryCode = location.country_code || location.provider_metadata?.country_code || null
   const displayName = String(
     location.display_name
     || [name, admin1, location.admin2, location.country].filter(Boolean).join(', ')
@@ -32,7 +34,7 @@ export function normalizeLocation(location) {
       ? location.provider_metadata
       : {}),
   }
-  for (const key of ['feature_code', 'population', 'elevation_m']) {
+  for (const key of ['feature_code', 'country_code', 'population', 'elevation_m']) {
     if (location[key] != null) providerMetadata[key] = location[key]
   }
 
@@ -42,6 +44,8 @@ export function normalizeLocation(location) {
     admin1,
     admin2: location.admin2 || null,
     country: location.country || null,
+    country_code: countryCode,
+    feature_code: featureCode,
     region: admin1,
     timezone: location.timezone || null,
     display_name: displayName,

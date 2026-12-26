@@ -41,11 +41,14 @@ export default function EnvironmentalDataSummary({ location }) {
   const [loadingMore, setLoadingMore] = useState(false)
   const requestSequence = useRef(null)
   const activeRequestId = useRef(null)
+  const activeController = useRef(null)
   if (requestSequence.current === null) {
     requestSequence.current = createEnvironmentalDataRequestSequence()
   }
 
   useEffect(() => {
+    activeController.current?.abort()
+    activeController.current = null
     const requestId = requestSequence.current.next()
     activeRequestId.current = requestId
     if (!location) {
@@ -59,19 +62,26 @@ export default function EnvironmentalDataSummary({ location }) {
     setError('')
     setLoading(true)
     setLoadingMore(false)
-    fetchEnvironmentalData(location, { offset: 0 })
+    const controller = new AbortController()
+    activeController.current = controller
+    fetchEnvironmentalData(location, { offset: 0, signal: controller.signal })
       .then(result => {
         setData(current => requestSequence.current.isCurrent(requestId) ? result : current)
       })
       .catch(requestError => {
+        if (controller.signal.aborted) return
         setError(current => requestSequence.current.isCurrent(requestId)
           ? requestError.message || 'Stored environmental records could not be loaded.'
           : current)
       })
       .finally(() => {
         setLoading(current => requestSequence.current.isCurrent(requestId) ? false : current)
+        if (activeController.current === controller) activeController.current = null
       })
-    return () => requestSequence.current.invalidate(requestId)
+    return () => {
+      controller.abort()
+      requestSequence.current.invalidate(requestId)
+    }
   }, [location?.latitude, location?.longitude])
 
   async function loadMore() {
@@ -81,16 +91,21 @@ export default function EnvironmentalDataSummary({ location }) {
 
     setError('')
     setLoadingMore(true)
+    activeController.current?.abort()
+    const controller = new AbortController()
+    activeController.current = controller
     try {
-      const result = await fetchEnvironmentalData(location, { offset: nextOffset })
+      const result = await fetchEnvironmentalData(location, { offset: nextOffset, signal: controller.signal })
       const merged = mergeEnvironmentalDataPages(data, result)
       setData(current => requestSequence.current.isCurrent(requestId) ? merged : current)
     } catch (requestError) {
+      if (controller.signal.aborted) return
       setError(current => requestSequence.current.isCurrent(requestId)
         ? requestError.message || 'Additional stored records could not be loaded.'
         : current)
     } finally {
       setLoadingMore(current => requestSequence.current.isCurrent(requestId) ? false : current)
+      if (activeController.current === controller) activeController.current = null
     }
   }
 

@@ -141,6 +141,83 @@ def test_resource_update_resets_status_and_delete_removes_record(db: Session) ->
     assert db.scalar(select(Resource.id).where(Resource.id == resource.id)) is None
 
 
+def test_resource_availability_can_be_managed_and_zero_stock_is_depleted(db: Session) -> None:
+    unavailable = resource_service.create_resource(
+        db,
+        ResourceCreate(
+            name="Closed depot",
+            resource_type="water",
+            quantity=5,
+            unit="litres",
+            latitude=10,
+            longitude=76,
+            status="unavailable",
+        ),
+    )
+    assert unavailable.status == "unavailable"
+    with pytest.raises(HTTPException) as raised:
+        resource_service.allocate_resource(db, unavailable.id, 1)
+    assert raised.value.status_code == 409
+
+    reopened = resource_service.update_resource(
+        db,
+        unavailable.id,
+        ResourceUpdate(status="available"),
+    )
+    assert reopened.status == "available"
+
+    depleted = resource_service.create_resource(
+        db,
+        ResourceCreate(
+            name="Empty depot",
+            resource_type="water",
+            quantity=0,
+            latitude=10,
+            longitude=76,
+        ),
+    )
+    assert depleted.status == "depleted"
+
+
+def test_positive_quantity_update_preserves_unavailable_status_unless_reopened(db: Session) -> None:
+    resource = resource_service.create_resource(
+        db,
+        ResourceCreate(
+            name="Closed depot",
+            resource_type="water",
+            quantity=5,
+            latitude=10,
+            longitude=76,
+            status="unavailable",
+        ),
+    )
+
+    updated = resource_service.update_resource(
+        db,
+        resource.id,
+        ResourceUpdate(quantity=8),
+    )
+
+    assert updated.quantity == 8
+    assert updated.status == "unavailable"
+
+
+def test_resource_status_inputs_reject_unsupported_values() -> None:
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        ResourceCreate(
+            name="Bad status",
+            resource_type="water",
+            quantity=1,
+            latitude=0,
+            longitude=0,
+            status="depleted",
+        )
+    with pytest.raises(ValidationError):
+        ResourceUpdate(status="unknown")
+
+
 @pytest.mark.parametrize(
     ("latitude", "longitude"),
     [(-90, -180), (90, 180), (0, 0)],

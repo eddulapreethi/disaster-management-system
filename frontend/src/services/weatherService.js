@@ -17,13 +17,13 @@ export function createWeatherRequestSequence() {
   }
 }
 
-export async function fetchOnDemandWeather(location) {
+export async function fetchOnDemandWeather(location, { signal } = {}) {
   const selectedLocation = normalizeLocation(location)
   const query = new URLSearchParams({
     latitude: String(selectedLocation.latitude),
     longitude: String(selectedLocation.longitude),
   })
-  const reading = await apiGet(`/weather/current?${query}`)
+  const reading = await apiGet(`/weather/current?${query}`, { signal })
   const requiredMeasurements = {
     temperature_c: reading.temperature_c,
     precipitation_mm: reading.precipitation_mm,
@@ -80,5 +80,6 @@ export async function fetchOnDemandWeather(location) {
     requestedLongitude: reading.requested_longitude ?? selectedLocation.longitude,
     measurementUnits: reading.measurement_units || {},
     provenance: reading.provenance || null,
+    canonicalRecord: reading.canonical_record || null,
   }
 }

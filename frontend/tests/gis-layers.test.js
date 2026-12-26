@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
+import { regionalLayerControlState } from '../src/services/regionalAnalysisService.js'
 import {
   GEOJSON_LAYERS,
   GEOJSON_LAYER_STYLES,
@@ -25,5 +26,20 @@ test('GIS response parser accepts FeatureCollections and rejects other payloads'
   assert.throws(
     () => parseGeoJsonFeatureCollection({ type: 'Feature', geometry: null }),
     /GeoJSON FeatureCollection/,
+  )
+})
+
+test('unavailable regional data layers stay unchecked and disabled', () => {
+  assert.deepEqual(
+    regionalLayerControlState({ available: false, loading: false }, true),
+    { checked: false, disabled: true },
+  )
+  assert.deepEqual(
+    regionalLayerControlState({ available: true, loading: true }, true),
+    { checked: false, disabled: true },
+  )
+  assert.deepEqual(
+    regionalLayerControlState({ available: true, loading: false }, true),
+    { checked: true, disabled: false },
   )
 })

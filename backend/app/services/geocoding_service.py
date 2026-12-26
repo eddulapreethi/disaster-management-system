@@ -37,6 +37,7 @@ def _normalize_result(item: dict[str, Any]) -> dict[str, Any]:
         "admin1": admin1,
         "admin2": admin2,
         "country": country,
+        "country_code": item.get("country_code"),
         "latitude": latitude,
         "longitude": longitude,
         "display_name": display_name,

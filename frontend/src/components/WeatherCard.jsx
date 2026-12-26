@@ -17,13 +17,14 @@ export default function WeatherCard({ location }) {
 
   useEffect(() => {
     let cancelled = false
+    const controller = new AbortController()
     setWeather(null)
     setLoading(true)
     async function refresh() {
       const requestId = requestSequence.current.next()
       setError(null)
       try {
-        const reading = await fetchOnDemandWeather(location)
+        const reading = await fetchOnDemandWeather(location, { signal: controller.signal })
         if (!cancelled && requestSequence.current.isCurrent(requestId)) setWeather(reading)
       } catch (requestError) {
         if (!cancelled && requestSequence.current.isCurrent(requestId)) {
@@ -37,6 +38,7 @@ export default function WeatherCard({ location }) {
     const interval = setInterval(refresh, 5 * 60_000)
     return () => {
       cancelled = true
+      controller.abort()
       requestSequence.current.invalidate()
       clearInterval(interval)
     }

@@ -2,6 +2,12 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import { alertLocation, alertTimestamp } from '../src/services/alertPresentation.js'
+import {
+  createInformationalAlert,
+  getAlerts,
+  updateAlertStatus,
+} from '../src/services/alertService.js'
+import { apiPost } from '../src/services/api.js'
 import { riskBand, riskColor } from '../src/services/stationData.js'
 import {
   environmentalSourceStatusPresentation,
@@ -40,6 +46,79 @@ test('alert card fields match the persisted API alert schema', () => {
 test('alerts without coordinates or valid timestamps render an explicit unavailable state', () => {
   assert.equal(alertLocation({ latitude: null, longitude: null }), 'Location unavailable')
   assert.equal(alertTimestamp({ created_at: 'not-a-date' }), 'Timestamp unavailable')
+})
+
+test('alert lifecycle client uses the authenticated listing and status endpoints', async () => {
+  const originalFetch = globalThis.fetch
+  const originalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  const requests = []
+  globalThis.localStorage = { getItem: key => key === 'disasterguard_access_token' ? 'test-token' : null }
+  globalThis.fetch = async (url, options) => {
+    requests.push({ url: String(url), options })
+    const response = String(url).endsWith('/alerts')
+      ? []
+      : options.method === 'POST'
+        ? { id: 9, status: 'active', source: 'User-created informational update' }
+        : { id: 8, status: 'acknowledged' }
+    return new Response(JSON.stringify(response), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    })
+  }
+
+  try {
+    assert.deepEqual(await getAlerts(), [])
+    assert.equal((await updateAlertStatus(8, 'acknowledged')).status, 'acknowledged')
+    assert.equal((await createInformationalAlert({
+      title: 'Preparedness note',
+      message: 'User-authored note only',
+    })).source, 'User-created informational update')
+    assert.equal(requests[0].url, 'http://localhost:8000/api/alerts')
+    assert.equal(requests[1].url, 'http://localhost:8000/api/alerts/8')
+    assert.equal(requests[1].options.method, 'PATCH')
+    assert.equal(requests[1].options.headers.get('Authorization'), 'Bearer test-token')
+    assert.deepEqual(JSON.parse(requests[1].options.body), { status: 'acknowledged' })
+    assert.equal(requests[2].url, 'http://localhost:8000/api/alerts/informational')
+    assert.equal(requests[2].options.method, 'POST')
+    assert.deepEqual(JSON.parse(requests[2].options.body), {
+      title: 'Preparedness note',
+      message: 'User-authored note only',
+    })
+  } finally {
+    globalThis.fetch = originalFetch
+    if (originalStorage) Object.defineProperty(globalThis, 'localStorage', originalStorage)
+    else delete globalThis.localStorage
+  }
+})
+
+test('alert lifecycle client rejects invalid IDs and unsupported status changes', async () => {
+  await assert.rejects(updateAlertStatus(0, 'resolved'), /valid alert/)
+  await assert.rejects(updateAlertStatus(8, 'active'), /acknowledged or resolved/)
+  await assert.rejects(createInformationalAlert({ title: ' ', message: 'body' }), /title and message/)
+})
+
+test('API validation errors show structured field messages without serializing objects', async () => {
+  const originalFetch = globalThis.fetch
+  const originalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  globalThis.localStorage = { getItem: () => null }
+  globalThis.fetch = async () => new Response(JSON.stringify({
+    detail: [{ loc: ['body', 'email'], msg: 'value is not a valid email address', type: 'value_error' }],
+  }), { status: 422, headers: { 'Content-Type': 'application/json' } })
+
+  try {
+    await assert.rejects(
+      apiPost('/auth/register', {}),
+      error => {
+        assert.equal(error.message, 'email: value is not a valid email address')
+        assert.doesNotMatch(error.message, /\[object Object\]/)
+        return true
+      },
+    )
+  } finally {
+    globalThis.fetch = originalFetch
+    if (originalStorage) Object.defineProperty(globalThis, 'localStorage', originalStorage)
+    else delete globalThis.localStorage
+  }
 })
 
 test('environmental catalog states distinguish empty, unverified, partial, stale and failed data', () => {
@@ -366,6 +445,32 @@ test('satellite service separates authentication, Catalog results, and image ava
     assert.equal(requests.length, 2)
     assert.match(requests[0].url, /\/api\/satellite\/status$/)
     assert.match(requests[1].url, /\/api\/satellite\/search\/sentinel-2\?/)
+  } finally {
+    globalThis.fetch = originalFetch
+    if (originalLocalStorage === undefined) delete globalThis.localStorage
+    else globalThis.localStorage = originalLocalStorage
+  }
+})
+
+test('satellite Catalog request forwards cancellation for an obsolete location', async () => {
+  const originalFetch = globalThis.fetch
+  const originalLocalStorage = globalThis.localStorage
+  globalThis.localStorage = { getItem: () => null }
+  let requestSignal
+  globalThis.fetch = async (_url, options) => new Promise((_resolve, reject) => {
+    requestSignal = options.signal
+    options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true })
+  })
+  const controller = new AbortController()
+  const request = searchSentinel2Catalog(
+    { latitude: -33.8688, longitude: 151.2093 },
+    { startDate: '2026-11-01', endDate: '2026-11-12', signal: controller.signal },
+  )
+
+  controller.abort()
+  try {
+    await assert.rejects(request, { name: 'AbortError' })
+    assert.equal(requestSignal.aborted, true)
   } finally {
     globalThis.fetch = originalFetch
     if (originalLocalStorage === undefined) delete globalThis.localStorage

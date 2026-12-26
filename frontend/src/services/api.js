@@ -20,8 +20,24 @@ function endpointUrl(path) {
   return normalized === '/' ? `${API_BASE}/` : `${API_BASE}/api${normalized}`
 }
 
+function formatApiDetail(detail, fallback) {
+  if (typeof detail === 'string' && detail.trim()) return detail
+  if (Array.isArray(detail)) {
+    const messages = detail
+      .filter(item => item && typeof item === 'object' && typeof item.msg === 'string')
+      .map(item => {
+        const location = Array.isArray(item.loc)
+          ? item.loc.filter(part => part !== 'body' && typeof part === 'string').join('.')
+          : ''
+        return location ? `${location}: ${item.msg}` : item.msg
+      })
+    if (messages.length) return messages.join('; ')
+  }
+  return fallback
+}
+
 async function request(path, options = {}, responseType = 'json') {
-  const { timeoutMs = 8000, ...fetchOptions } = options
+  const { timeoutMs = 8000, signal: requestSignal, ...fetchOptions } = options
   const headers = new Headers(options.headers || {})
   const token = localStorage.getItem(TOKEN_KEY)
   if (token) headers.set('Authorization', `Bearer ${token}`)
@@ -29,11 +45,11 @@ async function request(path, options = {}, responseType = 'json') {
     headers.set('Content-Type', 'application/json')
   }
 
-  const response = await fetch(endpointUrl(path), {
-    ...fetchOptions,
-    signal: AbortSignal.timeout(timeoutMs),
-    headers,
-  })
+  const timeoutSignal = AbortSignal.timeout(timeoutMs)
+  const signal = requestSignal
+    ? AbortSignal.any([requestSignal, timeoutSignal])
+    : timeoutSignal
+  const response = await fetch(endpointUrl(path), { ...fetchOptions, signal, headers })
   if (!response.ok) {
     const normalizedPath = path.replace(/^\/+/, '')
     if (response.status === 401 && !normalizedPath.startsWith('auth/')) {
@@ -46,7 +62,7 @@ async function request(path, options = {}, responseType = 'json') {
     let detail = `${response.status} ${response.statusText}`
     try {
       const payload = await response.json()
-      detail = payload.detail || detail
+      detail = formatApiDetail(payload?.detail, detail)
     } catch {
       // Keep the HTTP status when the response isn't JSON.
     }

@@ -56,13 +56,25 @@ app = FastAPI(
         "Data availability varies by location; prediction capability is not validated. "
         "Flood prediction remains unavailable until its readiness requirements are met."
     ),
+    openapi_tags=[
+        {
+            "name": "resources",
+            "description": (
+                "Shared application-wide inventory. Authenticated users view and manage "
+                "the same resource records."
+            ),
+        }
+    ],
     version="1.0.0",
     lifespan=lifespan,
 )
 
 origins = [
     origin.strip()
-    for origin in os.getenv("FRONTEND_ORIGINS", "http://localhost:5173").split(",")
+    for origin in os.getenv(
+        "FRONTEND_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173",
+    ).split(",")
     if origin.strip()
 ]
 app.add_middleware(

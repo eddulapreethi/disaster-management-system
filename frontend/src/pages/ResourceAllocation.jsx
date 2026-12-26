@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { apiDelete, apiGet, apiPatch, apiPost } from '../services/api'
+import { filterResources } from '../services/resourcePresentation'
 
 const EMPTY_RESOURCE = {
-  name: '', resource_type: 'water', quantity: '', unit: 'litres', latitude: '', longitude: '',
+  name: '', resource_type: 'water', quantity: '', unit: 'litres', latitude: '', longitude: '', status: 'available',
 }
 const EMPTY_DEMAND = {
   resource_type: 'water', quantity: '', unit: 'litres', latitude: '', longitude: '', priority_score: 50,
@@ -18,6 +19,22 @@ export default function ResourceAllocation() {
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const [fieldErrors, setFieldErrors] = useState({})
+  const [resourceSearch, setResourceSearch] = useState('')
+  const [resourceTypeFilter, setResourceTypeFilter] = useState('all')
+  const [resourceStatusFilter, setResourceStatusFilter] = useState('all')
+
+  const resourceTypes = useMemo(
+    () => [...new Set(resources.map(resource => resource.resource_type))].sort((a, b) => a.localeCompare(b)),
+    [resources],
+  )
+  const visibleResources = useMemo(
+    () => filterResources(resources, {
+      query: resourceSearch,
+      type: resourceTypeFilter,
+      status: resourceStatusFilter,
+    }),
+    [resources, resourceSearch, resourceTypeFilter, resourceStatusFilter],
+  )
 
   function showCoordinateError(field, minimum, maximum, event) {
     const input = event.currentTarget
@@ -56,6 +73,7 @@ export default function ResourceAllocation() {
         quantity: Number(resourceForm.quantity),
         latitude: Number(resourceForm.latitude),
         longitude: Number(resourceForm.longitude),
+        status: resourceForm.status === 'depleted' ? 'available' : resourceForm.status,
       }
       if (editingResourceId == null) await apiPost('/resources', payload)
       else await apiPatch(`/resources/${editingResourceId}`, payload)
@@ -78,6 +96,7 @@ export default function ResourceAllocation() {
       unit: resource.unit,
       latitude: String(resource.latitude),
       longitude: String(resource.longitude),
+      status: resource.status === 'depleted' ? 'available' : resource.status,
     })
   }
 
@@ -126,7 +145,8 @@ export default function ResourceAllocation() {
   return (
     <div>
       <h2 className="title">Resource allocation</h2>
-      <p className="sub">Plan requested supplies against saved inventory. Allocation prioritizes demand and nearby available depots.</p>
+      <p className="sub">Plan requested supplies against saved inventory. Allocation prioritizes demand and nearby available depots; distances are straight-line estimates, not road routes or response times.</p>
+      <p className="explain">Shared inventory: all authenticated users view and manage the same resource records. Changes and allocations affect the application-wide inventory.</p>
       {error && <div className="card" role="alert">{error}</div>}
       <div className="twocol">
         <form className="card" onSubmit={allocateDemand}>
@@ -134,7 +154,7 @@ export default function ResourceAllocation() {
           <label>Resource type</label>
           <input className="text-input" required value={demand.resource_type} onChange={event => setDemand(value => ({ ...value, resource_type: event.target.value }))} />
           <div className="formgrid">
-            <div><label>Quantity</label><input className="text-input" required type="number" min="1" value={demand.quantity} onChange={event => setDemand(value => ({ ...value, quantity: event.target.value }))} /></div>
+            <div><label>Quantity</label><input className="text-input" required type="number" min="1" step="1" value={demand.quantity} onChange={event => setDemand(value => ({ ...value, quantity: event.target.value }))} /></div>
             <div><label>Unit</label><input className="text-input" required value={demand.unit} onChange={event => setDemand(value => ({ ...value, unit: event.target.value }))} /></div>
             <div><label htmlFor="demand-latitude">Latitude (-90 to 90)</label><input id="demand-latitude" aria-invalid={Boolean(fieldErrors.demandLatitude)} aria-describedby="demand-latitude-error" className="text-input" required type="number" step="any" min="-90" max="90" value={demand.latitude} onInvalid={event => showCoordinateError('demandLatitude', -90, 90, event)} onChange={event => { clearFieldError('demandLatitude'); setDemand(value => ({ ...value, latitude: event.target.value })) }} />{fieldErrors.demandLatitude && <small id="demand-latitude-error" className="error" role="alert">{fieldErrors.demandLatitude}</small>}</div>
             <div><label htmlFor="demand-longitude">Longitude (-180 to 180)</label><input id="demand-longitude" aria-invalid={Boolean(fieldErrors.demandLongitude)} aria-describedby="demand-longitude-error" className="text-input" required type="number" step="any" min="-180" max="180" value={demand.longitude} onInvalid={event => showCoordinateError('demandLongitude', -180, 180, event)} onChange={event => { clearFieldError('demandLongitude'); setDemand(value => ({ ...value, longitude: event.target.value })) }} />{fieldErrors.demandLongitude && <small id="demand-longitude-error" className="error" role="alert">{fieldErrors.demandLongitude}</small>}</div>
@@ -150,11 +170,21 @@ export default function ResourceAllocation() {
           <input className="text-input" required value={resourceForm.name} onChange={event => setResourceForm(value => ({ ...value, name: event.target.value }))} />
           <div className="formgrid">
             <div><label>Type</label><input className="text-input" required value={resourceForm.resource_type} onChange={event => setResourceForm(value => ({ ...value, resource_type: event.target.value }))} /></div>
-            <div><label>Quantity</label><input className="text-input" required type="number" min="0" value={resourceForm.quantity} onChange={event => setResourceForm(value => ({ ...value, quantity: event.target.value }))} /></div>
+            <div><label>Quantity</label><input className="text-input" required type="number" min="0" step="1" value={resourceForm.quantity} onChange={event => setResourceForm(value => ({ ...value, quantity: event.target.value }))} /></div>
             <div><label>Unit</label><input className="text-input" required value={resourceForm.unit} onChange={event => setResourceForm(value => ({ ...value, unit: event.target.value }))} /></div>
             <div><label htmlFor="resource-latitude">Latitude (-90 to 90)</label><input id="resource-latitude" aria-invalid={Boolean(fieldErrors.resourceLatitude)} aria-describedby="resource-latitude-error" className="text-input" required type="number" step="any" min="-90" max="90" value={resourceForm.latitude} onInvalid={event => showCoordinateError('resourceLatitude', -90, 90, event)} onChange={event => { clearFieldError('resourceLatitude'); setResourceForm(value => ({ ...value, latitude: event.target.value })) }} />{fieldErrors.resourceLatitude && <small id="resource-latitude-error" className="error" role="alert">{fieldErrors.resourceLatitude}</small>}</div>
             <div><label htmlFor="resource-longitude">Longitude (-180 to 180)</label><input id="resource-longitude" aria-invalid={Boolean(fieldErrors.resourceLongitude)} aria-describedby="resource-longitude-error" className="text-input" required type="number" step="any" min="-180" max="180" value={resourceForm.longitude} onInvalid={event => showCoordinateError('resourceLongitude', -180, 180, event)} onChange={event => { clearFieldError('resourceLongitude'); setResourceForm(value => ({ ...value, longitude: event.target.value })) }} />{fieldErrors.resourceLongitude && <small id="resource-longitude-error" className="error" role="alert">{fieldErrors.resourceLongitude}</small>}</div>
           </div>
+          <label htmlFor="resource-status">Availability</label>
+          <select
+            id="resource-status"
+            value={resourceForm.status}
+            onChange={event => setResourceForm(value => ({ ...value, status: event.target.value }))}
+          >
+            <option value="available">Available</option>
+            <option value="unavailable">Unavailable</option>
+          </select>
+          <p className="explain">A quantity of zero is automatically marked depleted and cannot be allocated.</p>
           <button className="btn" type="submit" disabled={saving}>{saving ? 'Saving...' : editingResourceId == null ? 'Add to inventory' : 'Save inventory changes'}</button>
           {editingResourceId != null && <button className="btn-outline" type="button" onClick={() => { setEditingResourceId(null); setResourceForm(EMPTY_RESOURCE) }}>Cancel edit</button>}
         </form>
@@ -165,7 +195,7 @@ export default function ResourceAllocation() {
           {plan.allocations.map(item => (
             <div className="detailbox" key={item.demand_id}>
               <div className="kv"><span>{item.resource_type}: {item.allocated}/{item.requested} {item.sources[0]?.unit || demand.unit}</span><span>Shortage: {item.shortage}</span></div>
-              {item.sources.map(source => <div className="kv" key={source.resource_id}><span>{source.name}</span><span>{source.quantity} {source.unit}, {source.distance_km} km</span></div>)}
+              {item.sources.map(source => <div className="kv" key={source.resource_id}><span>{source.name}</span><span>{source.quantity} {source.unit}, {source.distance_km} km straight-line estimate</span></div>)}
               {item.pickup_route?.stops.length > 0 && <p className="explain">Suggested pickup order: {item.pickup_route.stops.map(stop => stop.name).join(' -> ')} ({item.pickup_route.total_distance_km} km straight-line estimate).</p>}
             </div>
           ))}
@@ -176,6 +206,30 @@ export default function ResourceAllocation() {
         <div className="sectitle">Saved inventory</div>
         {loading && <p>Loading inventory...</p>}
         {!loading && resources.length === 0 && <p>No inventory records yet. Add a resource above.</p>}
+        {resources.length > 0 && (
+          <div className="formgrid">
+            <div>
+              <label htmlFor="resource-search">Search inventory</label>
+              <input id="resource-search" className="text-input" value={resourceSearch} onChange={event => setResourceSearch(event.target.value)} placeholder="Name, category, or unit" />
+            </div>
+            <div>
+              <label htmlFor="resource-type-filter">Category</label>
+              <select id="resource-type-filter" value={resourceTypeFilter} onChange={event => setResourceTypeFilter(event.target.value)}>
+                <option value="all">All categories</option>
+                {resourceTypes.map(type => <option key={type} value={type}>{type}</option>)}
+              </select>
+            </div>
+            <div>
+              <label htmlFor="resource-status-filter">Availability</label>
+              <select id="resource-status-filter" value={resourceStatusFilter} onChange={event => setResourceStatusFilter(event.target.value)}>
+                <option value="all">All statuses</option>
+                <option value="available">Available</option>
+                <option value="unavailable">Unavailable</option>
+                <option value="depleted">Depleted</option>
+              </select>
+            </div>
+          </div>
+        )}
         <table>
           <thead>
             <tr>
@@ -183,9 +237,10 @@ export default function ResourceAllocation() {
             </tr>
           </thead>
           <tbody>
-            {resources.map(resource => <tr key={resource.id}><td>{resource.name}</td><td>{resource.resource_type}</td><td>{resource.quantity} {resource.unit}</td><td>{resource.latitude}, {resource.longitude}</td><td>{resource.status}</td><td><button className="btn-outline" type="button" disabled={saving} onClick={() => editResource(resource)}>Edit</button> <button className="btn-outline" type="button" disabled={saving} onClick={() => removeResource(resource)}>Remove</button></td></tr>)}
+            {visibleResources.map(resource => <tr key={resource.id}><td>{resource.name}</td><td>{resource.resource_type}</td><td>{resource.quantity} {resource.unit}</td><td>{resource.latitude}, {resource.longitude}</td><td>{resource.status}</td><td><button className="btn-outline" type="button" disabled={saving} onClick={() => editResource(resource)}>Edit</button> <button className="btn-outline" type="button" disabled={saving} onClick={() => removeResource(resource)}>Remove</button></td></tr>)}
           </tbody>
         </table>
+        {!loading && resources.length > 0 && visibleResources.length === 0 && <p className="explain">No resources match the current search and filters.</p>}
       </div>
     </div>
   )

@@ -15,8 +15,10 @@ class GeocodingServiceTests(unittest.TestCase):
                     "admin1": "Telangana",
                     "admin2": "Hyderabad",
                     "country": "India",
+                    "country_code": "IN",
                     "latitude": 17.385,
                     "longitude": 78.4867,
+                    "feature_code": "PPL",
                     "timezone": "Asia/Kolkata",
                     "population": 6800000,
                 }
@@ -32,6 +34,8 @@ class GeocodingServiceTests(unittest.TestCase):
         self.assertEqual(results[0]["name"], "Hyderabad")
         self.assertEqual(results[0]["admin1"], "Telangana")
         self.assertEqual(results[0]["country"], "India")
+        self.assertEqual(results[0]["country_code"], "IN")
+        self.assertEqual(results[0]["feature_code"], "PPL")
         self.assertEqual(results[0]["display_name"], "Hyderabad, Telangana, Hyderabad, India")
         self.assertAlmostEqual(results[0]["latitude"], 17.385)
         self.assertAlmostEqual(results[0]["longitude"], 78.4867)
@@ -67,4 +71,5 @@ class GeocodingServiceTests(unittest.TestCase):
         })
 
         self.assertIsNone(result["country"])
+        self.assertIsNone(result["country_code"])
         self.assertEqual(result["display_name"], "Open ocean")

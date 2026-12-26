@@ -1,7 +1,14 @@
 import hashlib
 import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 
-from app.services.historical_data_readiness import get_historical_analytics, get_historical_data_readiness
+from app.services.historical_data_readiness import (
+    _get_cached_value,
+    get_historical_analytics,
+    get_historical_data_readiness,
+)
 from ml.preprocessing.file_integrity import sha256_file
 
 
@@ -209,3 +216,25 @@ def test_readiness_keeps_partial_analytics_visible_without_claiming_full_readine
     assert result["training_status"] == "NOT_READY"
     assert result["analytics_summary"]["unique_event_ids"] == 1
     assert result["failed_dataset_count"] == 1
+
+
+def test_concurrent_historical_checks_share_one_expensive_build(tmp_path) -> None:
+    key = ("concurrent-readiness-test", str(tmp_path))
+    start = threading.Barrier(2)
+    calls = 0
+
+    def factory():
+        nonlocal calls
+        calls += 1
+        time.sleep(0.05)
+        return {"status": "READY"}
+
+    def read_cache():
+        start.wait()
+        return _get_cached_value(key, factory)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(lambda _: read_cache(), range(2)))
+
+    assert results == [{"status": "READY"}, {"status": "READY"}]
+    assert calls == 1

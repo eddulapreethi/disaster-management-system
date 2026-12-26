@@ -43,15 +43,13 @@ def _dataset_fingerprint(project_root: Path) -> str:
 
 
 def _get_cached_value(cache_key: tuple[str, str], factory):
-    now = time.monotonic()
     with _CACHE_LOCK:
         cached = _CACHE.get(cache_key)
-        if cached and now - cached[0] < _CACHE_TTL_SECONDS:
+        if cached and time.monotonic() - cached[0] < _CACHE_TTL_SECONDS:
             return deepcopy(cached[1])
-    value = factory()
-    with _CACHE_LOCK:
-        _CACHE[cache_key] = (now, value)
-    return deepcopy(value)
+        value = factory()
+        _CACHE[cache_key] = (time.monotonic(), value)
+        return deepcopy(value)
 
 
 def _sha256(path: Path) -> str:

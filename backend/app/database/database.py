@@ -106,6 +106,12 @@ def _upgrade_sqlite_resource_constraints(bind=engine) -> None:
         return
 
     with bind.begin() as connection:
+        connection.execute(
+            text(
+                "UPDATE resources SET status = 'depleted' "
+                "WHERE quantity = 0 AND status = 'available'"
+            )
+        )
         for operation, event in (("insert", "INSERT"), ("update", "UPDATE")):
             connection.execute(
                 text(
@@ -117,6 +123,32 @@ def _upgrade_sqlite_resource_constraints(bind=engine) -> None:
                     "BEGIN SELECT RAISE(ABORT, 'Resource quantity or coordinates are invalid'); END"
                 )
             )
+
+
+def _upgrade_sqlite_alert_schema(bind=engine) -> None:
+    if bind.dialect.name != "sqlite" or not inspect(bind).has_table("alerts"):
+        return
+
+    additions = {
+        "source": "VARCHAR(120) NOT NULL DEFAULT 'DisasterGuard saved application estimate'",
+        "status": "VARCHAR(24) NOT NULL DEFAULT 'active'",
+        "updated_at": "DATETIME",
+        "acknowledged_at": "DATETIME",
+        "resolved_at": "DATETIME",
+    }
+    with bind.begin() as connection:
+        columns = {column["name"] for column in inspect(connection).get_columns("alerts")}
+        for name, definition in additions.items():
+            if name not in columns:
+                connection.execute(
+                    text(f"ALTER TABLE alerts ADD COLUMN {name} {definition}")
+                )
+        connection.execute(
+            text(
+                "UPDATE alerts SET updated_at = COALESCE(updated_at, created_at, CURRENT_TIMESTAMP) "
+                "WHERE updated_at IS NULL"
+            )
+        )
 
 
 def _upgrade_sqlite_incident_schema(bind=engine) -> None:
@@ -181,6 +213,7 @@ def create_tables() -> None:
     _upgrade_sqlite_weather_schema()
     _upgrade_sqlite_hydrology_schema()
     _upgrade_sqlite_resource_constraints()
+    _upgrade_sqlite_alert_schema()
     _upgrade_sqlite_incident_schema()
 
 

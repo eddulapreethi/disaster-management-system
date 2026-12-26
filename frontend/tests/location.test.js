@@ -7,13 +7,17 @@ import {
   createEnvironmentalDataRequestSequence,
   fetchEnvironmentalData,
 } from '../src/services/environmentalDataService.js'
-import { predictRisk } from '../src/services/predictionService.js'
+import { fetchPredictionReadiness } from '../src/services/predictionService.js'
 import {
   locationFromCoordinates,
   normalizeLocation,
   requestCurrentLocation,
   selectLocation,
 } from '../src/services/location.js'
+import {
+  loadSelectedLocation,
+  saveSelectedLocation,
+} from '../src/services/selectedLocationStorage.js'
 import { createWeatherRequestSequence, fetchOnDemandWeather } from '../src/services/weatherService.js'
 
 function installBrowserFetch(handler) {
@@ -112,6 +116,24 @@ test('manual geocoding returns selectable named results with validated coordinat
   }
 })
 
+test('location search forwards cancellation to the backend request', async () => {
+  let requestSignal
+  const browser = installBrowserFetch((_url, options) => new Promise((_resolve, reject) => {
+    requestSignal = options.signal
+    options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true })
+  }))
+  const controller = new AbortController()
+  const request = searchLocations('Kolkata', controller.signal)
+
+  controller.abort()
+  try {
+    await assert.rejects(request, { name: 'AbortError' })
+    assert.equal(requestSignal.aborted, true)
+  } finally {
+    browser.restore()
+  }
+})
+
 test('map clicks create coordinate-only selections without reverse-geocoding', () => {
   let updatedLocation = null
   const mapPoint = locationFromCoordinates(40.7128, -74.006, 'Map selection')
@@ -146,11 +168,74 @@ test('location contract accepts coordinates across continents and preserves sour
     metadata_provider: 'open-meteo-geocoding',
     timezone: 'Etc/UTC',
     feature_code: 'PPL',
+    country_code: 'IN',
     population: 100,
   })
   assert.equal(geocoded.metadata_provider, 'open-meteo-geocoding')
-  assert.deepEqual(geocoded.provider_metadata, { feature_code: 'PPL', population: 100 })
+  assert.deepEqual(geocoded.provider_metadata, { feature_code: 'PPL', country_code: 'IN', population: 100 })
+  assert.equal(geocoded.feature_code, 'PPL')
+  assert.equal(geocoded.country_code, 'IN')
   assert.equal(geocoded.timezone, 'Etc/UTC')
+})
+
+test('selected location persists validated coordinates and context without environmental observations', () => {
+  const values = new Map()
+  const storage = {
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, value),
+    removeItem: key => values.delete(key),
+  }
+  const selected = {
+    id: 'city-1',
+    name: 'Sydney',
+    country: 'Australia',
+    country_code: 'AU',
+    feature_code: 'PPL',
+    latitude: -33.8688,
+    longitude: 151.2093,
+    weather: { temperature_c: 24 },
+    hydrology: { observation_time: 'stale' },
+  }
+
+  saveSelectedLocation(selected, storage)
+  const restored = loadSelectedLocation(storage)
+  const serialized = values.get('disasterguard_selected_location')
+
+  assert.equal(restored.name, 'Sydney')
+  assert.equal(restored.country_code, 'AU')
+  assert.equal(restored.feature_code, 'PPL')
+  assert.deepEqual([restored.latitude, restored.longitude], [-33.8688, 151.2093])
+  assert.deepEqual(restored.geometry, {
+    type: 'Point',
+    coordinates: [151.2093, -33.8688],
+  })
+  assert.doesNotMatch(serialized, /weather|hydrology|observation_time/i)
+})
+
+test('selected location persistence ignores missing or malformed stored data', () => {
+  const values = new Map([['disasterguard_selected_location', '{"latitude":91,"longitude":0}']])
+  const storage = {
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, value),
+    removeItem: key => values.delete(key),
+  }
+
+  assert.equal(loadSelectedLocation(storage), null)
+  assert.equal(values.has('disasterguard_selected_location'), false)
+  assert.equal(loadSelectedLocation({
+    getItem: () => '{not json',
+    removeItem() {},
+  }), null)
+})
+
+test('clearing selected location removes only its persisted selection', () => {
+  const values = new Map([['disasterguard_selected_location', '{"latitude":1,"longitude":2}']])
+  saveSelectedLocation(null, {
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, value),
+    removeItem: key => values.delete(key),
+  })
+  assert.equal(values.has('disasterguard_selected_location'), false)
 })
 
 test('weather requests use the currently selected location coordinates', async () => {
@@ -204,6 +289,27 @@ test('weather requests use the currently selected location coordinates', async (
   }
 })
 
+test('weather requests can be cancelled when their selected location changes', async () => {
+  let requestSignal
+  const browser = installBrowserFetch((_url, options) => new Promise((_resolve, reject) => {
+    requestSignal = options.signal
+    options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true })
+  }))
+  const controller = new AbortController()
+  const request = fetchOnDemandWeather(
+    { name: 'Selected place', latitude: 10, longitude: 20 },
+    { signal: controller.signal },
+  )
+
+  controller.abort()
+  try {
+    await assert.rejects(request, { name: 'AbortError' })
+    assert.equal(requestSignal.aborted, true)
+  } finally {
+    browser.restore()
+  }
+})
+
 test('weather service preserves stale and fetch provenance without calling it current', async () => {
   const observationTime = new Date(Date.now() - 3 * 60 * 60_000).toISOString()
   const fetchedAt = new Date().toISOString()
@@ -228,6 +334,7 @@ test('weather service preserves stale and fetch provenance without calling it cu
     observation_age_seconds: 10800,
     max_age_seconds: 7200,
     measurement_units: { temperature_c: '°C', precipitation_mm: 'mm', wind_speed_kmh: 'km/h' },
+    canonical_record: { contract_version: '1.0', record_type: 'observation' },
   }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
 
   try {
@@ -237,6 +344,25 @@ test('weather service preserves stale and fetch provenance without calling it cu
     assert.equal(reading.fetchedAt, fetchedAt)
     assert.equal(reading.latitude, 9.95)
     assert.equal(reading.requestedLatitude, 9.93)
+    assert.deepEqual(reading.canonicalRecord, { contract_version: '1.0', record_type: 'observation' })
+  } finally {
+    browser.restore()
+  }
+})
+
+test('location coverage request can be cancelled when selection changes', async () => {
+  let requestSignal
+  const browser = installBrowserFetch((_url, options) => new Promise((_resolve, reject) => {
+    requestSignal = options.signal
+    options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true })
+  }))
+  const controller = new AbortController()
+  const request = fetchLocationCoverage({ latitude: -33.8688, longitude: 151.2093 }, { signal: controller.signal })
+
+  controller.abort()
+  try {
+    await assert.rejects(request, { name: 'AbortError' })
+    assert.equal(requestSignal.aborted, true)
   } finally {
     browser.restore()
   }
@@ -309,6 +435,27 @@ test('environmental data query uses selected coordinates and returns distinct so
   }
 })
 
+test('environmental data request can be cancelled when selection changes', async () => {
+  let requestSignal
+  const browser = installBrowserFetch((_url, options) => new Promise((_resolve, reject) => {
+    requestSignal = options.signal
+    options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true })
+  }))
+  const controller = new AbortController()
+  const request = fetchEnvironmentalData(
+    { latitude: -33.8688, longitude: 151.2093 },
+    { signal: controller.signal },
+  )
+
+  controller.abort()
+  try {
+    await assert.rejects(request, { name: 'AbortError' })
+    assert.equal(requestSignal.aborted, true)
+  } finally {
+    browser.restore()
+  }
+})
+
 test('environmental catalog forwards the requested pagination offset', async () => {
   const browser = installBrowserFetch(async () => new Response(JSON.stringify({
     records: [],
@@ -341,26 +488,46 @@ test('environmental request sequence prevents an older location response from re
   assert.equal(sequence.isCurrent(secondRequest), false)
 })
 
-test('stale weather does not proceed to a prediction request', async () => {
+test('flood prediction page can load NOT_READY status without requesting a prediction', async () => {
+  const readiness = {
+    prediction: { status: 'NOT_READY', message: 'A compatible model is not ready.' },
+    ml_model: { status: 'NOT_READY' },
+    features: { status: 'NOT_READY', runtime_builder_status: 'NOT_READY' },
+    flood_training_data: {
+      status: 'NOT_READY',
+      missing_evidence: ['verified_window_labels'],
+      files: { verified_window_labels: { path: 'ml/datasets/flood_training/gauge_danger_level_labels.csv' } },
+      blocking_requirements: ['verified_negative_windows'],
+      requirements: { verified_negative_windows: { details: 'Complete observation evidence is missing.' } },
+    },
+  }
+  const browser = installBrowserFetch(async () => new Response(JSON.stringify(readiness), {
+    status: 200,
+    headers: { 'Content-Type': 'application/json' },
+  }))
+
+  try {
+    const result = await fetchPredictionReadiness()
+    assert.equal(result.prediction.status, 'NOT_READY')
+    assert.equal(result.flood_training_data.missing_evidence[0], 'verified_window_labels')
+    assert.equal(browser.requests.length, 1)
+    assert.match(browser.requests[0].url, /\/api\/data-readiness\/ml$/)
+    assert.notEqual(browser.requests[0].options.method, 'POST')
+  } finally {
+    browser.restore()
+  }
+})
+
+test('prediction readiness rejects an incomplete backend response', async () => {
   const browser = installBrowserFetch(async () => new Response(JSON.stringify({
-    temperature_c: 20,
-    precipitation_mm: 1,
-    wind_speed_kmh: 5,
-    observation_time: new Date(Date.now() - 3 * 60 * 60_000).toISOString(),
-    fetched_at: new Date().toISOString(),
-    source: 'open-meteo',
-    freshness_status: 'STALE',
-    freshness_message: 'Outside freshness window',
-    max_age_seconds: 7200,
+    prediction: { status: 'NOT_READY' },
   }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
 
   try {
     await assert.rejects(
-      predictRisk({ name: 'Kochi', latitude: 9.93, longitude: 76.27 }),
-      /weather observation is stale/i,
+      fetchPredictionReadiness(),
+      /incomplete flood-prediction readiness response/i,
     )
-    assert.equal(browser.requests.length, 1)
-    assert.match(browser.requests[0].url, /\/weather\/current\?/)
   } finally {
     browser.restore()
   }

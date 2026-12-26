@@ -7,6 +7,8 @@ import {
   searchSentinel2Catalog,
 } from '../services/satelliteService'
 
+const NOOP = () => {}
+
 function dateString(date) {
   return date.toISOString().slice(0, 10)
 }
@@ -23,7 +25,11 @@ function createDefaultDates() {
   return { startDate: dateString(start), endDate: dateString(end) }
 }
 
-export default function SatelliteSceneCard({ location }) {
+export default function SatelliteSceneCard({
+  location,
+  onCatalogResult = NOOP,
+  onCatalogStatus = NOOP,
+}) {
   const defaults = createDefaultDates()
   const [startDate, setStartDate] = useState(defaults.startDate)
   const [endDate, setEndDate] = useState(defaults.endDate)
@@ -40,12 +46,17 @@ export default function SatelliteSceneCard({ location }) {
     imagery: 'NOT_CHECKED',
   })
   const requestSequence = useRef(null)
+  const activeController = useRef(null)
   if (!requestSequence.current) requestSequence.current = createSatelliteRequestSequence()
 
   useEffect(() => {
+    activeController.current?.abort()
+    activeController.current = null
     requestSequence.current.invalidate()
     setScene(null)
     setCatalog(null)
+    onCatalogResult(null)
+    onCatalogStatus({ status: 'NOT_CHECKED', error: null })
     setCatalogError('')
     setImageError('')
     setLoading('')
@@ -55,8 +66,11 @@ export default function SatelliteSceneCard({ location }) {
       catalogResults: 'NOT_CHECKED',
       imagery: 'NOT_CHECKED',
     })
-    return () => requestSequence.current.invalidate()
-  }, [location?.latitude, location?.longitude, startDate, endDate])
+    return () => {
+      activeController.current?.abort()
+      requestSequence.current.invalidate()
+    }
+  }, [location?.latitude, location?.longitude, startDate, endDate, onCatalogResult, onCatalogStatus])
 
   useEffect(() => {
     if (!scene) {
@@ -71,6 +85,9 @@ export default function SatelliteSceneCard({ location }) {
   async function searchCatalog() {
     if (!location) return
     const requestId = requestSequence.current.next()
+    activeController.current?.abort()
+    const controller = new AbortController()
+    activeController.current = controller
     let authenticationChecked = false
     setLoading('catalog')
     setScene(null)
@@ -83,14 +100,18 @@ export default function SatelliteSceneCard({ location }) {
       catalogResults: 'NOT_CHECKED',
       imagery: 'NOT_CHECKED',
     })
+    onCatalogStatus({ status: 'CHECKING', error: null })
     try {
-      const authentication = await fetchSatelliteStatus()
+      const authentication = await fetchSatelliteStatus({ signal: controller.signal })
       if (!requestSequence.current.isCurrent(requestId)) return
       authenticationChecked = true
       setStatus(current => ({ ...current, authentication: authentication.authentication_status, catalogSearch: 'REQUESTED' }))
-      const result = await searchSentinel2Catalog(location, { startDate, endDate })
+      onCatalogStatus({ status: 'SEARCHING', error: null })
+      const result = await searchSentinel2Catalog(location, { startDate, endDate, signal: controller.signal })
       if (!requestSequence.current.isCurrent(requestId)) return
       setCatalog(result)
+      onCatalogResult(result)
+      onCatalogStatus({ status: result.catalog_results_status, error: null })
       setStatus({
         authentication: authentication.authentication_status,
         catalogSearch: result.catalog_search_status,
@@ -101,28 +122,41 @@ export default function SatelliteSceneCard({ location }) {
       if (!requestSequence.current.isCurrent(requestId)) return
       if (!authenticationChecked && requestError.status === 503) {
         setStatus(current => ({ ...current, authentication: 'UNAVAILABLE' }))
+        onCatalogStatus({ status: 'UNAVAILABLE', error: requestError.message || 'Copernicus OAuth could not be checked.' })
         setCatalogError(`Authentication is unavailable: ${requestError.message || 'Copernicus OAuth could not be checked.'}`)
       } else if (!authenticationChecked) {
         setStatus(current => ({ ...current, authentication: 'ERROR' }))
+        onCatalogStatus({ status: 'ERROR', error: requestError.message || 'Copernicus OAuth could not be checked.' })
         setCatalogError(`Authentication check failed: ${requestError.message || 'Copernicus OAuth could not be checked.'}`)
       } else {
         setStatus(current => ({ ...current, catalogSearch: 'ERROR' }))
+        onCatalogStatus({ status: 'ERROR', error: requestError.message || 'Sentinel-2 Catalog search could not be completed.' })
         setCatalogError(requestError.message || 'Sentinel-2 Catalog search could not be completed.')
       }
     } finally {
       if (requestSequence.current.isCurrent(requestId)) setLoading('')
+      if (activeController.current === controller) activeController.current = null
     }
   }
 
   async function retrieveScene() {
     if (!location || !catalog?.features?.length || loading) return
     const requestId = requestSequence.current.next()
+    activeController.current?.abort()
+    const controller = new AbortController()
+    activeController.current = controller
     setLoading('image')
     setScene(null)
     setImageError('')
     setStatus(current => ({ ...current, imagery: 'REQUESTED' }))
     try {
-      const result = await fetchSentinel2Scene(location, { startDate, endDate, width: 64, height: 64 })
+      const result = await fetchSentinel2Scene(location, {
+        startDate,
+        endDate,
+        width: 64,
+        height: 64,
+        signal: controller.signal,
+      })
       if (requestSequence.current.isCurrent(requestId)) {
         setScene(result)
         setStatus(current => ({ ...current, imagery: result.metadata.imagery_status }))
@@ -137,6 +171,7 @@ export default function SatelliteSceneCard({ location }) {
       }
     } finally {
       if (requestSequence.current.isCurrent(requestId)) setLoading('')
+      if (activeController.current === controller) activeController.current = null
     }
   }
 

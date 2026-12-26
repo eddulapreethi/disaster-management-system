@@ -1,8 +1,12 @@
 """Reusable wording templates for deterministic assistant responses."""
 
-ESTIMATE_DISCLAIMER = (
-    "This is an automated estimate, not an official warning or a substitute for "
-    "instructions from local emergency services."
+GENERAL_PREPAREDNESS_DISCLAIMER = (
+    "General preparedness information only; not a forecast, validated risk estimate, "
+    "official warning, or substitute for instructions from local emergency services."
+)
+PREDICTION_DISCLAIMER = (
+    "A model estimate is not an official warning or a substitute for instructions from "
+    "local emergency services. DisasterGuard has no validated flood-prediction model."
 )
 
 RISK_SUMMARY_TEMPLATE = "{hazard} risk is {risk_band} (score {risk_score}/100)."

@@ -1,40 +1,22 @@
-import { apiPost } from './api.js'
-import { fetchOnDemandWeather } from './weatherService.js'
+import { apiGet } from './api.js'
 
-export async function predictRisk(location) {
-  const weather = await fetchOnDemandWeather(location)
-  if (weather.freshnessStatus !== 'READY') {
-    throw new Error('The weather observation is stale; no estimate was created.')
-  }
-  const rainfall = weather.rainMm ?? weather.precipitationMm
-  if (rainfall == null || weather.temperatureC == null || weather.windKmh == null) {
-    throw new Error('The current weather response is missing rainfall, temperature, or wind; no estimate was created.')
-  }
+const READINESS_TIMEOUT_MS = 20000
 
-  const data = await apiPost('/predictions', {
-    disaster_type: 'flood',
-    latitude: station.lat,
-    longitude: station.lng,
-    rainfall_mm: rainfall,
-    temperature_c: weather.temperatureC,
-    wind_speed_kmh: weather.windKmh,
+export async function fetchPredictionReadiness(options = {}) {
+  const readiness = await apiGet('/data-readiness/ml', {
+    timeoutMs: READINESS_TIMEOUT_MS,
+    ...options,
   })
-  const prediction = data.prediction
-  const result = {
-    offline: false,
-    model_source: data.model_source,
-    model_version: data.model_version,
-    target_value: data.target_value,
-    target_interpretation: data.target_interpretation,
-    disaster_type: prediction.disaster_type,
-    risk_score: prediction.risk_score,
-    risk_band: data.risk_band,
-    explanation: data.explanation,
-    top_contributions: data.top_contributions || [],
-    recommendations: data.recommendations || [],
-    input_provenance: data.input_provenance,
-    input_observation: prediction,
+
+  if (
+    !readiness
+    || !readiness.prediction
+    || !readiness.ml_model
+    || !readiness.features
+    || !readiness.flood_training_data
+  ) {
+    throw new Error('The backend returned an incomplete flood-prediction readiness response.')
   }
-  sessionStorage.setItem('disasterguard_latest_prediction', JSON.stringify(result))
-  return result
+
+  return readiness
 }

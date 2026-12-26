@@ -1,5 +1,5 @@
 import os
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, field_validator
@@ -30,6 +30,7 @@ class AssistantHistoryMessage(BaseModel):
 class AssistantChatRequest(BaseModel):
     question: str = Field(min_length=1, max_length=1000)
     history: list[AssistantHistoryMessage] | None = Field(default=None, max_length=8)
+    regional_context: dict[str, Any] | None = None
 
     @field_validator("question")
     @classmethod
@@ -48,7 +49,13 @@ def chat(
 ):
     try:
         history = [message.model_dump() for message in data.history or []]
-        return answer_question(data.question, db, user, history=history)
+        return answer_question(
+            data.question,
+            db,
+            user,
+            history=history,
+            regional_context=data.regional_context,
+        )
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
