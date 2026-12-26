@@ -94,6 +94,51 @@ export async function fetchSatelliteStatus(options = {}) {
   return status
 }
 
+export async function fetchSentinel1Observation(location, {
+  lookbackDays = 30,
+  signal,
+} = {}) {
+  const selectedLocation = normalizeLocation(location)
+  if (!Number.isInteger(lookbackDays) || lookbackDays < 1 || lookbackDays > 90) {
+    throw new Error('Satellite observation lookback must be between 1 and 90 days.')
+  }
+  const query = new URLSearchParams({
+    latitude: String(selectedLocation.latitude),
+    longitude: String(selectedLocation.longitude),
+    lookback_days: String(lookbackDays),
+  })
+  const result = await apiGet(`/satellite/observation/sentinel-1?${query}`, { signal, timeoutMs: 120_000 })
+  if (
+    !['AVAILABLE', 'NO_SUITABLE_SCENE'].includes(result?.status)
+    || !result.selected_coordinates
+    || result.selected_coordinates.latitude !== selectedLocation.latitude
+    || result.selected_coordinates.longitude !== selectedLocation.longitude
+    || !Array.isArray(result.scenes)
+    || !Array.isArray(result.method_limitations)
+  ) {
+    throw new Error('Sentinel-1 observation response did not match the selected location or required contract.')
+  }
+  if (result.status === 'AVAILABLE') {
+    if (
+      result.processing_status !== 'CANDIDATE_SCREENING_COMPLETE_NOT_FLOOD_VALIDATED'
+      || typeof result.acquisition_time !== 'string'
+      || !result.scene
+      || ![
+        'ACQUISITION_TIME_AND_CATALOG_ITEM_ID_PATH_MATCHED',
+        'ACQUISITION_TIME_VERIFIED_FILTERS_REQUESTED_CATALOG_ITEM_ID_UNVERIFIED',
+      ].includes(result.scene_match_status)
+      || result.process_source_metadata?.acquisition_time !== result.acquisition_time
+      || result.process_source_metadata?.source_tile_count !== 1
+      || !result.spatial_coverage?.bbox
+      || result.possible_inundation_geometry !== null
+      || result.validation_status !== 'NOT_VALIDATED_AGAINST_REFERENCE_OBSERVATIONS'
+    ) {
+      throw new Error('Sentinel-1 observation response was incomplete or overstated its validation status.')
+    }
+  }
+  return result
+}
+
 export async function searchSentinel2Catalog(location, { startDate, endDate, ...options } = {}) {
   const query = locationQuery(location, startDate, endDate)
   const result = await apiGet(`/satellite/search/sentinel-2?${query}`, options)

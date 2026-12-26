@@ -13,7 +13,7 @@ h2.title{font-family:'Space Grotesk';font-size:1.3rem;margin:0 0 .2rem;letter-sp
 .pill.medium{background:rgba(214,139,31,.15);color:var(--med);}
 .pill.high{background:rgba(210,69,44,.15);color:var(--high);}
 .twocol{display:grid;grid-template-columns:1.1fr .9fr;gap:1rem;margin-top:1rem;}
-@media(max-width:900px){.twocol{grid-template-columns:1fr;}}
+@media(max-width:900px){.twocol{grid-template-columns:minmax(0,1fr);}.twocol>*{min-width:0;}}
 table{width:100%;border-collapse:collapse;font-size:.85rem;}
 th{text-align:left;color:var(--ink2);font-weight:600;font-size:.72rem;text-transform:uppercase;letter-spacing:.03em;padding:.4rem .5rem;border-bottom:1px solid var(--border);}
 td{padding:.55rem .5rem;border-bottom:1px solid var(--border);}

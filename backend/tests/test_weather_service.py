@@ -2,11 +2,14 @@ import os
 import asyncio
 import unittest
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import patch
 from unittest.mock import AsyncMock
 
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 from app.database.connection import Base
 from app.database.database import _upgrade_sqlite_weather_schema
@@ -14,6 +17,8 @@ from app.models.user import User
 from app.models.weather_observation import WeatherObservation
 from app.api.weather import WeatherObservationRead, current_weather
 from app.services import weather_service as service
+from app.api import weather as weather_api
+from app.utils.authentication import get_current_user
 
 
 class WeatherServiceTests(unittest.TestCase):
@@ -119,6 +124,57 @@ class WeatherServiceTests(unittest.TestCase):
                 {"name": "Kochi", "latitude": 9.9312, "longitude": 76.2673},
                 {"current": {"time": "2026-10-06T12:00", "temperature_2m": 28}},
             )
+
+    def test_daily_forecast_validates_real_ordered_unique_dates_and_preserves_missing_values(self) -> None:
+        location = {"name": "Kochi", "latitude": 9.9312, "longitude": 76.2673}
+        payload = {
+            "latitude": 9.9,
+            "longitude": 76.2,
+            "timezone": "UTC",
+            "utc_offset_seconds": 0,
+            "current_units": {
+                "temperature_2m": "°C",
+                "relative_humidity_2m": "%",
+                "precipitation": "mm",
+                "rain": "mm",
+                "wind_speed_10m": "km/h",
+                "surface_pressure": "hPa",
+            },
+            "current": {
+                "time": "2026-10-06T12:00",
+                "temperature_2m": 28.5,
+                "relative_humidity_2m": 75,
+                "precipitation": 1.2,
+                "rain": 1.2,
+                "wind_speed_10m": 10,
+                "surface_pressure": 1008,
+            },
+            "daily_units": {
+                "temperature_2m_max": "°C",
+                "temperature_2m_min": "°C",
+                "precipitation_sum": "mm",
+                "precipitation_probability_max": "%",
+            },
+            "daily": {
+                "time": ["2026-10-06", "2026-10-07"],
+                "temperature_2m_max": [30, None],
+                "temperature_2m_min": [22, 21],
+                "precipitation_sum": [None, 0],
+                "precipitation_probability_max": [40, 0],
+            },
+        }
+        record = service._parse_location_response(location, payload, include_daily_forecast=True)
+        self.assertEqual(record["daily_forecast"][0]["precipitation_sum"], None)
+        self.assertIsNone(record["daily_forecast"][1]["temperature_2m_max"])
+
+        for dates in (
+            ["2026-02-30", "2026-03-01"],
+            ["2026-10-06", "2026-10-06"],
+            ["2026-10-07", "2026-10-06"],
+        ):
+            payload["daily"]["time"] = dates
+            with self.assertRaisesRegex(RuntimeError, "date"):
+                service._parse_location_response(location, payload, include_daily_forecast=True)
 
     def test_parse_location_response_rejects_invalid_timestamp_and_units(self) -> None:
         payload = {
@@ -250,6 +306,28 @@ class WeatherServiceTests(unittest.TestCase):
                 current_weather(51.5072, -0.1276, user)
         self.assertEqual(raised.exception.status_code, 502)
         self.assertEqual(raised.exception.detail, "provider unavailable")
+
+    def test_location_weather_assessment_requires_auth_and_returns_separate_forecast(self) -> None:
+        application = FastAPI()
+        application.include_router(weather_api.router, prefix="/api")
+        unauthenticated = TestClient(application).get(
+            "/api/weather/assessment?latitude=9.9&longitude=76.2"
+        )
+        self.assertEqual(unauthenticated.status_code, 401)
+
+        application.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=7)
+        expected = {
+            "status": "READY",
+            "forecast_model_status": "PROVIDER_MODEL_FORECAST",
+            "daily_forecast": [{"date": "2026-10-06", "precipitation_sum": None}],
+        }
+        with patch.object(weather_api, "fetch_location_weather", return_value=expected) as fetch:
+            response = TestClient(application).get(
+                "/api/weather/assessment?latitude=9.9&longitude=76.2"
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), expected)
+        fetch.assert_called_once_with(9.9, 76.2, include_daily_forecast=True)
 
     def test_configured_locations_uses_environment_coordinates(self) -> None:
         with patch.dict(

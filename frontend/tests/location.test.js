@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
 
 import { searchLocations } from '../src/services/locationSearchService.js'
 import { fetchLocationCoverage } from '../src/services/coverageService.js'
@@ -516,6 +517,23 @@ test('flood prediction page can load NOT_READY status without requesting a predi
   } finally {
     browser.restore()
   }
+})
+
+test('Risk Prediction presents separate evidence sections and the required NOT_READY explanation', async () => {
+  const page = await readFile(new URL('../src/pages/RiskPrediction.jsx', import.meta.url), 'utf8')
+  const sectionOrder = [
+    '<WeatherCard',
+    '<RiverForecastCard',
+    '<SatelliteObservationCard',
+    '<EnvironmentalEvidenceAssessment',
+    'DisasterGuard ML flood prediction readiness',
+  ].map(section => page.indexOf(section))
+  assert.ok(sectionOrder.every(index => index >= 0))
+  assert.deepEqual(sectionOrder, [...sectionOrder].sort((left, right) => left - right))
+  assert.match(
+    page,
+    /Flood prediction is currently unavailable because the validated training and evaluation evidence is incomplete\./,
+  )
 })
 
 test('prediction readiness rejects an incomplete backend response', async () => {

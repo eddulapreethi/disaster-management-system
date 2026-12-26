@@ -5,7 +5,7 @@ import math
 import os
 import re
 import threading
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -129,7 +129,12 @@ def _observation_key(station_id: str, observation_time: datetime, source: str) -
     return station_id, _as_utc(observation_time).isoformat(), source
 
 
-def _parse_location_response(location: dict[str, float | str], payload: dict[str, Any]) -> dict[str, Any]:
+def _parse_location_response(
+    location: dict[str, float | str],
+    payload: dict[str, Any],
+    *,
+    include_daily_forecast: bool = False,
+) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise RuntimeError("Open-Meteo response for a location was not an object.")
     current = payload.get("current")
@@ -225,6 +230,59 @@ def _parse_location_response(location: dict[str, float | str], payload: dict[str
                 raise RuntimeError("Open-Meteo returned non-positive pressure.")
             values[key] = number
 
+    daily_forecast = None
+    if include_daily_forecast:
+        daily = payload.get("daily")
+        daily_units = payload.get("daily_units")
+        expected_daily_units = {
+            "temperature_2m_max": "°C",
+            "temperature_2m_min": "°C",
+            "precipitation_sum": "mm",
+            "precipitation_probability_max": "%",
+        }
+        if not isinstance(daily, dict) or not isinstance(daily_units, dict):
+            raise RuntimeError("Open-Meteo response did not include daily forecast data and units.")
+        dates = daily.get("time")
+        if (
+            not isinstance(dates, list)
+            or not dates
+            or any(not isinstance(value, str) or len(value) != 10 for value in dates)
+            or dates != sorted(set(dates))
+        ):
+            raise RuntimeError("Open-Meteo returned an invalid or unordered daily forecast date axis.")
+        try:
+            parsed_dates = [date.fromisoformat(value) for value in dates]
+        except ValueError as error:
+            raise RuntimeError("Open-Meteo returned an invalid daily forecast calendar date.") from error
+        if any(value.isoformat() != raw for value, raw in zip(parsed_dates, dates, strict=True)):
+            raise RuntimeError("Open-Meteo returned an invalid daily forecast calendar date.")
+        if any(daily_units.get(field) != unit for field, unit in expected_daily_units.items()):
+            raise RuntimeError("Open-Meteo returned unexpected or missing daily forecast units.")
+        for field in expected_daily_units:
+            daily_values = daily.get(field)
+            if not isinstance(daily_values, list) or len(daily_values) != len(dates):
+                raise RuntimeError(f"Open-Meteo daily forecast field {field!r} is not aligned to its date axis.")
+        daily_forecast = []
+        for index, forecast_date in enumerate(dates):
+            item: dict[str, Any] = {"date": forecast_date}
+            for field in expected_daily_units:
+                value = daily[field][index]
+                if value is None:
+                    item[field] = None
+                    continue
+                try:
+                    number = float(value)
+                except (TypeError, ValueError) as error:
+                    raise RuntimeError(f"Open-Meteo returned invalid daily forecast value for {field!r}.") from error
+                if not math.isfinite(number):
+                    raise RuntimeError(f"Open-Meteo returned non-finite daily forecast value for {field!r}.")
+                if field in {"precipitation_sum", "precipitation_probability_max"} and number < 0:
+                    raise RuntimeError(f"Open-Meteo returned negative daily forecast value for {field!r}.")
+                if field == "precipitation_probability_max" and number > 100:
+                    raise RuntimeError("Open-Meteo returned precipitation probability above 100 percent.")
+                item[field] = number
+            daily_forecast.append(item)
+
     return {
         "station_id": _station_id(str(location["name"])),
         "station_name": location["name"],
@@ -244,23 +302,34 @@ def _parse_location_response(location: dict[str, float | str], payload: dict[str
         },
         "observation_time": observation_time,
         "fetched_at": datetime.now(timezone.utc),
+        "daily_forecast": daily_forecast,
+        "daily_forecast_units": expected_daily_units if include_daily_forecast else None,
         **values,
     }
 
 
-def _fetch_batch(locations: list[dict[str, float | str]]) -> list[dict[str, Any]]:
+def _fetch_batch(
+    locations: list[dict[str, float | str]],
+    *,
+    include_daily_forecast: bool = False,
+) -> list[dict[str, Any]]:
     """Fetch many configured coordinates in one Open-Meteo API request."""
-    query = urlencode(
-        {
-            "latitude": ",".join(str(location["latitude"]) for location in locations),
-            "longitude": ",".join(str(location["longitude"]) for location in locations),
-            "current": "temperature_2m,relative_humidity_2m,precipitation,rain,wind_speed_10m,surface_pressure",
-            "timezone": "UTC",
-            "temperature_unit": "celsius",
-            "wind_speed_unit": "kmh",
-            "precipitation_unit": "mm",
-        }
-    )
+    parameters = {
+        "latitude": ",".join(str(location["latitude"]) for location in locations),
+        "longitude": ",".join(str(location["longitude"]) for location in locations),
+        "current": "temperature_2m,relative_humidity_2m,precipitation,rain,wind_speed_10m,surface_pressure",
+        "timezone": "UTC",
+        "temperature_unit": "celsius",
+        "wind_speed_unit": "kmh",
+        "precipitation_unit": "mm",
+    }
+    if include_daily_forecast:
+        parameters["daily"] = (
+            "temperature_2m_max,temperature_2m_min,precipitation_sum,"
+            "precipitation_probability_max"
+        )
+        parameters["forecast_days"] = "7"
+    query = urlencode(parameters)
     request = Request(
         f"{OPEN_METEO_URL}?{query}",
         headers={"User-Agent": "DisasterGuard-AI/1.0"},
@@ -279,10 +348,22 @@ def _fetch_batch(locations: list[dict[str, float | str]]) -> list[dict[str, Any]
         raise RuntimeError(
             f"Open-Meteo returned {len(response_items)} locations for {len(locations)} requested coordinates."
         )
-    return [_parse_location_response(location, item) for location, item in zip(locations, response_items, strict=True)]
+    return [
+        _parse_location_response(
+            location,
+            item,
+            include_daily_forecast=include_daily_forecast,
+        )
+        for location, item in zip(locations, response_items, strict=True)
+    ]
 
 
-def fetch_location_weather(latitude: float, longitude: float) -> dict[str, Any]:
+def fetch_location_weather(
+    latitude: float,
+    longitude: float,
+    *,
+    include_daily_forecast: bool = False,
+) -> dict[str, Any]:
     """Fetch and validate current weather directly for one selected coordinate."""
     if isinstance(latitude, bool) or isinstance(longitude, bool):
         raise ValueError("Latitude and longitude must be numeric coordinates, not booleans.")
@@ -301,7 +382,10 @@ def fetch_location_weather(latitude: float, longitude: float) -> dict[str, Any]:
         "latitude": latitude,
         "longitude": longitude,
     }
-    record = _fetch_batch([location])[0]
+    if include_daily_forecast:
+        record = _fetch_batch([location], include_daily_forecast=True)[0]
+    else:
+        record = _fetch_batch([location])[0]
     age_seconds = (datetime.now(timezone.utc) - _as_utc(record["observation_time"])).total_seconds()
     if age_seconds < -300:
         raise RuntimeError("Open-Meteo returned an observation more than five minutes in the future.")
@@ -353,6 +437,10 @@ def fetch_location_weather(latitude: float, longitude: float) -> dict[str, Any]:
         "measurement_units": WEATHER_MEASUREMENT_UNITS,
         "provenance": provenance,
     }
+    if include_daily_forecast:
+        result["daily_forecast"] = record["daily_forecast"]
+        result["daily_forecast_units"] = record["daily_forecast_units"]
+        result["forecast_model_status"] = "PROVIDER_MODEL_FORECAST"
     result["canonical_record"] = normalize_weather_record(result).model_dump(mode="json")
     return result
 
