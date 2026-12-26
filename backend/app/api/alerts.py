@@ -10,9 +10,12 @@ from app.services.alert_service import (
     update_alert_status,
 )
 from app.services.global_alert_feed import fetch_global_alert_feed
+from app.services.provider_cache import AsyncFeedCache
 from app.utils.authentication import get_current_user
 
 router = APIRouter(prefix="/alerts", tags=["alerts"])
+# Callers in this process share a fetch; other workers have independent caches.
+global_feed_cache = AsyncFeedCache(ttl_seconds=240, degraded_ttl_seconds=60)
 
 
 @router.get(
@@ -26,7 +29,7 @@ router = APIRouter(prefix="/alerts", tags=["alerts"])
 async def get_global_alerts(
     _user: User = Depends(get_current_user),
 ):
-    return await fetch_global_alert_feed()
+    return await global_feed_cache.get(fetch_global_alert_feed)
 
 
 @router.post("/informational", response_model=AlertRead, status_code=status.HTTP_201_CREATED)

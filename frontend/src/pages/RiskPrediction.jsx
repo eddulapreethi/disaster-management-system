@@ -3,6 +3,7 @@ import WeatherCard from '../components/WeatherCard'
 import LocationCoverage from '../components/LocationCoverage'
 import EnvironmentalDataSummary from '../components/EnvironmentalDataSummary'
 import SatelliteSceneCard from '../components/SatelliteSceneCard'
+import RiverForecastCard from '../components/RiverForecastCard'
 import LocationSearchField from '../components/LocationSearchField'
 import { useSelectedLocation } from '../services/LocationContext'
 import { fetchPredictionReadiness } from '../services/predictionService'
@@ -69,6 +70,7 @@ export default function RiskPrediction() {
         </div>
 
         <div>
+          <RiverForecastCard location={selectedLocation} />
           <section className="card" aria-label="Flood prediction readiness">
             <div className="sectitle">Flood prediction status</div>
             {readinessLoading && <p role="status">Checking model, feature, and training-data readiness…</p>}

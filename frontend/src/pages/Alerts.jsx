@@ -42,15 +42,23 @@ export default function Alerts() {
   useEffect(() => {
     let active = true
     const controller = new AbortController()
-    fetchGlobalAlerts({ signal: controller.signal })
-      .then(data => { if (active) setGlobalFeed(data) })
+    const load = () => fetchGlobalAlerts({ signal: controller.signal })
+      .then(data => {
+        if (active) {
+          setGlobalFeed(data)
+          setGlobalError('')
+        }
+      })
       .catch(requestError => {
         if (active && !controller.signal.aborted) {
+          // Earlier records stay on screen with their original fetch times.
           setGlobalError(requestError.message || 'Global provider feeds could not be loaded.')
         }
       })
       .finally(() => { if (active) setGlobalLoading(false) })
-    return () => { active = false; controller.abort() }
+    load()
+    const timer = window.setInterval(load, 5 * 60_000)
+    return () => { active = false; window.clearInterval(timer); controller.abort() }
   }, [])
 
   async function changeStatus(alert, status) {
@@ -126,6 +134,8 @@ export default function Alerts() {
         <p className="explain">Subnational region metadata is not structured in these feed responses; the region filter only matches a provider-supplied region field. USGS place text is not parsed into an administrative boundary.</p>
         {globalLoading && <p role="status">Loading GDACS and USGS independently…</p>}
         {globalError && <p className="error" role="alert">{globalError}</p>}
+        {globalFeed?.cache_status === "HIT" && <p className="explain" role="status">Cached feed; provider fetch timestamps below are unchanged.</p>}
+        {globalError && globalFeed && <p className="pill med" role="status">Not current: refresh failed. Showing earlier provider fetch times.</p>}
         {globalFeed && (
           <>
             <div className="formgrid" aria-label="Global feed provider status">

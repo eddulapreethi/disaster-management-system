@@ -179,3 +179,27 @@ def test_global_alert_endpoint_requires_authentication_and_returns_feed(monkeypa
     assert response.status_code == 200
     assert response.json()["status"] == "SUCCESS_NO_NEW_DATA"
 
+
+def test_partial_provider_failure_keeps_other_provider_records(monkeypatch) -> None:
+    good = {
+        "provider": "GDACS",
+        "status": "READY",
+        "fetched_at": "2026-01-01T00:00:00Z",
+        "records_returned": 1,
+        "records": [{"id": "gdacs-1", "event_time": "2026-01-01T00:00:00Z"}],
+        "message": None,
+    }
+    failed = {
+        "provider": "USGS ComCat",
+        "status": "TIMEOUT",
+        "fetched_at": None,
+        "records_returned": 0,
+        "records": [],
+        "message": "USGS did not respond before the request timed out.",
+    }
+    monkeypatch.setattr(global_alert_feed, "_fetch_gdacs", lambda: good)
+    monkeypatch.setattr(global_alert_feed, "_fetch_usgs", lambda: failed)
+    result = asyncio.run(global_alert_feed.fetch_global_alert_feed())
+    assert result["status"] == "PARTIAL"
+    assert [item["id"] for item in result["records"]] == ["gdacs-1"]
+    assert [item["status"] for item in result["providers"]] == ["READY", "TIMEOUT"]

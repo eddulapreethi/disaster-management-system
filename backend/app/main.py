@@ -22,6 +22,7 @@ from app.api import (
     readiness,
     recommendations,
     resources,
+    river_forecast,
     satellite,
     simulations,
     users,
@@ -113,6 +114,7 @@ app.include_router(coverage.router, prefix="/api")
 app.include_router(environmental_data.router, prefix="/api")
 app.include_router(incidents.router, prefix="/api")
 app.include_router(earthquake_events.router, prefix="/api")
+app.include_router(river_forecast.router, prefix="/api")
 
 
 @app.get("/")
