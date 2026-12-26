@@ -139,7 +139,9 @@ Interactive docs: <http://127.0.0.1:8000/docs>
 - `GET /api/users/me` — current account
 - `POST`, `GET /api/predictions` — create a risk estimate and view your history
 - `POST /api/recommendations` — generate guidance from a prediction and optional simulation
-- `GET /api/alerts` — list generated in-app estimate alerts
+- `GET /api/alerts` — list the signed-in user's informational updates
+- `POST /api/alerts/informational` — create a private user-authored note; this does not create a hazard warning
+- `PATCH /api/alerts/{alert_id}` — acknowledge or resolve an owned alert
 - `POST`, `GET /api/simulations` — run and view saved Digital Twin scenarios
 - `GET`, `POST /api/resources` — list or create inventory
 - `PATCH`, `DELETE /api/resources/{resource_id}` — edit or remove inventory

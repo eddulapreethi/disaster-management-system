@@ -3,6 +3,7 @@ from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.exc import IntegrityError
 
 from app.database.database import (
+    _upgrade_sqlite_alert_schema,
     _upgrade_sqlite_incident_schema,
     _upgrade_sqlite_hydrology_schema,
     _upgrade_sqlite_provider_metadata_schema,
@@ -102,7 +103,8 @@ def test_sqlite_resource_upgrade_rejects_invalid_writes_and_preserves_existing_r
             connection.execute(
                 text(
                     "INSERT INTO resources VALUES "
-                    "(1, 'Depot', 'water', 5, 'litres', 10, 76, 'available')"
+                    "(1, 'Depot', 'water', 5, 'litres', 10, 76, 'available'), "
+                    "(2, 'Empty depot', 'water', 0, 'litres', 10, 76, 'available')"
                 )
             )
 
@@ -110,7 +112,10 @@ def test_sqlite_resource_upgrade_rejects_invalid_writes_and_preserves_existing_r
         _upgrade_sqlite_resource_constraints(engine)
 
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT COUNT(*) FROM resources")).scalar_one() == 1
+            assert connection.execute(text("SELECT COUNT(*) FROM resources")).scalar_one() == 2
+            assert connection.execute(
+                text("SELECT status FROM resources WHERE id = 2")
+            ).scalar_one() == "depleted"
         values_to_reject = (
             (2, "Bad latitude", "water", 1, "litres", 91, 76, "available"),
             (3, "Bad quantity", "water", -1, "litres", 10, 76, "available"),
@@ -126,6 +131,58 @@ def test_sqlite_resource_upgrade_rejects_invalid_writes_and_preserves_existing_r
                         ),
                         dict(zip(("id", "name", "resource_type", "quantity", "unit", "latitude", "longitude", "status"), values, strict=True)),
                     )
+    finally:
+        engine.dispose()
+
+
+def test_sqlite_alert_upgrade_adds_informational_lifecycle_without_losing_rows() -> None:
+    engine = create_engine("sqlite:///:memory:")
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "CREATE TABLE alerts (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, "
+                    "title TEXT NOT NULL, message TEXT NOT NULL, severity VARCHAR(20) NOT NULL, "
+                    "disaster_type VARCHAR(40) NOT NULL, latitude FLOAT, longitude FLOAT, "
+                    "created_at DATETIME NOT NULL)"
+                )
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO alerts VALUES "
+                    "(1, 7, 'Saved estimate', 'Informational only', 'moderate', 'storm', 10, 76, "
+                    "'2026-01-02 03:04:05')"
+                )
+            )
+
+        _upgrade_sqlite_alert_schema(engine)
+        _upgrade_sqlite_alert_schema(engine)
+
+        with engine.connect() as connection:
+            columns = {column["name"] for column in inspect(connection).get_columns("alerts")}
+            row = connection.execute(
+                text(
+                    "SELECT title, source, status, created_at, updated_at, acknowledged_at, resolved_at "
+                    "FROM alerts WHERE id = 1"
+                )
+            ).one()
+
+        assert {
+            "source",
+            "status",
+            "updated_at",
+            "acknowledged_at",
+            "resolved_at",
+        } <= columns
+        assert row == (
+            "Saved estimate",
+            "DisasterGuard saved application estimate",
+            "active",
+            "2026-01-02 03:04:05",
+            "2026-01-02 03:04:05",
+            None,
+            None,
+        )
     finally:
         engine.dispose()
 

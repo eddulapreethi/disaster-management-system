@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
@@ -8,6 +10,7 @@ class ResourceCreate(BaseModel):
     unit: str = Field(default="units", min_length=1, max_length=30)
     latitude: float = Field(ge=-90, le=90, allow_inf_nan=False, strict=True)
     longitude: float = Field(ge=-180, le=180, allow_inf_nan=False, strict=True)
+    status: Literal["available", "unavailable"] = "available"
 
     @field_validator("name", "resource_type", "unit")
     @classmethod
@@ -25,6 +28,7 @@ class ResourceUpdate(BaseModel):
     unit: str | None = Field(default=None, min_length=1, max_length=30)
     latitude: float | None = Field(default=None, ge=-90, le=90, allow_inf_nan=False, strict=True)
     longitude: float | None = Field(default=None, ge=-180, le=180, allow_inf_nan=False, strict=True)
+    status: Literal["available", "unavailable"] | None = None
 
     @field_validator("name", "resource_type", "unit")
     @classmethod

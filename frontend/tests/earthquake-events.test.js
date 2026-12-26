@@ -181,6 +181,28 @@ test('authenticated API service sends only the bounded event path and normalizes
   }
 })
 
+test('earthquake provider request forwards cancellation for an obsolete location query', async () => {
+  const previousFetch = globalThis.fetch
+  const previousLocalStorage = globalThis.localStorage
+  globalThis.localStorage = { getItem: () => 'test-token', removeItem: () => {} }
+  let requestSignal
+  globalThis.fetch = async (_url, options) => new Promise((_resolve, reject) => {
+    requestSignal = options.signal
+    options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true })
+  })
+  const controller = new AbortController()
+  const request = fetchEarthquakeEvents(filters, bbox, { signal: controller.signal })
+
+  controller.abort()
+  try {
+    await assert.rejects(request, { name: 'AbortError' })
+    assert.equal(requestSignal.aborted, true)
+  } finally {
+    globalThis.fetch = previousFetch
+    globalThis.localStorage = previousLocalStorage
+  }
+})
+
 test('maps unavailable and authorization responses to safe user-facing messages', () => {
   assert.match(getEarthquakeRequestError({ status: 401 }), /session is not authorized/)
   assert.match(getEarthquakeRequestError({ status: 403 }), /session is not authorized/)

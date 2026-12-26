@@ -15,6 +15,8 @@ export default function LocationSearchField({ value = null, onChange, label = 'L
   const [manualLongitude, setManualLongitude] = useState('')
   const [coordinateError, setCoordinateError] = useState('')
   const requestIdRef = useRef(0)
+  const selectedName = value?.display_name || value?.name || ''
+  const queryMatchesSelection = query.trim() === selectedName.trim()
 
   useEffect(() => {
     setQuery(value?.display_name || value?.name || '')
@@ -28,20 +30,24 @@ export default function LocationSearchField({ value = null, onChange, label = 'L
   }, [value])
 
   useEffect(() => {
+    const currentRequest = ++requestIdRef.current
+    const controller = new AbortController()
     const trimmed = query.trim()
-    if (!trimmed || trimmed.length < 2 || trimmed.startsWith('Coordinates ')) {
+    const isCurrentSelection = trimmed === selectedName.trim()
+    if (!trimmed || trimmed.length < 2 || trimmed.startsWith('Coordinates ') || isCurrentSelection) {
       setResults([])
       setSearchLoading(false)
       setSearchError('')
-      return undefined
+      return () => controller.abort()
     }
 
-    const currentRequest = ++requestIdRef.current
+    setResults([])
+    setHighlightedIndex(-1)
     setSearchLoading(true)
     setSearchError('')
     const timeoutId = setTimeout(async () => {
       try {
-        const matches = await searchLocations(trimmed)
+        const matches = await searchLocations(trimmed, controller.signal)
         if (currentRequest !== requestIdRef.current) return
         setResults(matches)
         setHighlightedIndex(matches.length ? 0 : -1)
@@ -49,7 +55,13 @@ export default function LocationSearchField({ value = null, onChange, label = 'L
         if (requestError?.name === 'AbortError') return
         if (currentRequest !== requestIdRef.current) return
         setResults([])
-        setSearchError('Unable to search locations right now. Please try a broader place name or retry in a moment.')
+        setSearchError(
+          requestError?.name === 'TimeoutError'
+            ? 'Location search timed out. Retry or enter coordinates instead.'
+            : requestError?.status === 503
+              ? 'The place-name provider is temporarily unavailable. Retry later or enter coordinates instead.'
+              : 'Unable to search locations right now. Retry or enter coordinates instead.',
+        )
       } finally {
         if (currentRequest === requestIdRef.current) {
           setSearchLoading(false)
@@ -59,8 +71,9 @@ export default function LocationSearchField({ value = null, onChange, label = 'L
 
     return () => {
       clearTimeout(timeoutId)
+      controller.abort()
     }
-  }, [query])
+  }, [query, value?.display_name, value?.name])
 
   function handleLocationSelect(location) {
     let nextLocation
@@ -184,7 +197,7 @@ export default function LocationSearchField({ value = null, onChange, label = 'L
           ))}
         </div>
       )}
-      {!searchLoading && query.trim().length >= 2 && !searchError && !results.length && (
+      {!searchLoading && query.trim().length >= 2 && !queryMatchesSelection && !searchError && !results.length && (
         <p className="explain" style={{ marginTop: '.75rem' }}>No places matched that search. Try a broader place name or enter coordinates.</p>
       )}
       <div className="formgrid" style={{ marginTop: '.8rem' }}>

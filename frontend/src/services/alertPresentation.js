@@ -5,7 +5,9 @@ export function alertLocation(alert) {
   return `${alert.latitude.toFixed(4)}, ${alert.longitude.toFixed(4)}`
 }
 
-export function alertTimestamp(alert) {
-  const date = new Date(alert.created_at)
+export function alertTimestamp(alert, field = 'created_at') {
+  const raw = alert?.[field]
+  if (typeof raw !== 'string') return 'Timestamp unavailable'
+  const date = new Date(raw)
   return Number.isNaN(date.getTime()) ? 'Timestamp unavailable' : date.toLocaleString()
 }

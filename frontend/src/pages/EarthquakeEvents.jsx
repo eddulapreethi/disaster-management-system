@@ -92,13 +92,14 @@ export default function EarthquakeEvents() {
 
     const requestId = requestSequence.current.next()
     let active = true
+    const controller = new AbortController()
     setLoading(true)
     setError('')
     setResult(null)
     setSelectedEventId(null)
     const timer = setTimeout(async () => {
       try {
-        const nextResult = await fetchEarthquakeEvents(filters, queryArea)
+        const nextResult = await fetchEarthquakeEvents(filters, queryArea, { signal: controller.signal })
         if (!active || !requestSequence.current.isCurrent(requestId)) return
         setResult(nextResult)
         setSelectedEventId(nextResult.events[0]?.id || null)
@@ -115,6 +116,7 @@ export default function EarthquakeEvents() {
     return () => {
       active = false
       clearTimeout(timer)
+      controller.abort()
     }
   }, [filters, queryArea, refreshVersion])
 

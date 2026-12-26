@@ -42,6 +42,7 @@ def _source_readiness(
     now: datetime,
 ) -> dict[str, Any]:
     last_fetch = state.last_successful_fetch_at if state else None
+    last_checked = state.last_checked_at if state else None
     observation_age_seconds = (
         (now - _as_utc(latest.observation_time)).total_seconds()
         if latest
@@ -59,15 +60,17 @@ def _source_readiness(
     else:
         freshness_status = "READY"
         message = "Latest observation is within the configured freshness window."
-    status = freshness_status
-    if state is None or state.last_successful_fetch_at is None:
-        collection_status = "UNAVAILABLE"
-    elif state.status == "ERROR":
+    if state and state.status == "ERROR":
+        error_text = (state.last_error or state.message or "").lower()
         collection_status = (
-            "PARSE_ERRORS"
+            "TIMEOUT"
+            if "timeout" in error_text or "timed out" in error_text
+            else "PARSE_ERRORS"
             if state.parse_errors
             else "ERROR"
         )
+    elif state is None or state.last_successful_fetch_at is None:
+        collection_status = "UNAVAILABLE"
     elif state.records_returned == 0:
         collection_status = "SUCCESS_EMPTY_RESPONSE"
     elif state.records_received == 0:
@@ -78,6 +81,11 @@ def _source_readiness(
         collection_status = "SUCCESS_WITH_NEW_DATA"
     else:
         collection_status = "SUCCESS_NO_NEW_DATA"
+    status = (
+        "TIMEOUT"
+        if latest is None and collection_status == "TIMEOUT"
+        else freshness_status
+    )
     return {
         "source": source,
         "resource_id": resource_id,
@@ -89,6 +97,7 @@ def _source_readiness(
         "observation_fetched_at": utc_isoformat(latest.fetched_at) if latest else None,
         "observation_age_seconds": max(0, int(observation_age_seconds)) if observation_age_seconds is not None else None,
         "last_fetch": utc_isoformat(last_fetch),
+        "last_checked": utc_isoformat(last_checked),
         "station_id": latest.station_id if latest else None,
         "station_id_is_internal": True,
         "latest_station": latest.station_name if latest else None,
@@ -141,6 +150,8 @@ def get_hydrology_status(db: Session) -> dict[str, Any]:
     statuses = {source["status"] for source in source_statuses}
     if "ERROR" in statuses:
         overall = "ERROR"
+    elif "TIMEOUT" in statuses:
+        overall = "TIMEOUT"
     elif "UNAVAILABLE" in statuses:
         overall = "UNAVAILABLE"
     elif "STALE" in statuses:
@@ -153,6 +164,7 @@ def get_hydrology_status(db: Session) -> dict[str, Any]:
         "READY": "All configured CWC sources have observations within the freshness window.",
         "STALE": "One or more CWC sources have stale observations.",
         "UNAVAILABLE": "One or more CWC sources have no collected observations.",
+        "TIMEOUT": "One or more CWC source requests timed out; existing observations retain their own freshness status.",
         "ERROR": "One or more CWC sources encountered a collection or parsing error.",
     }
     return {
@@ -236,30 +248,14 @@ def _readiness_fingerprint(project_root: Path, model_path: Path, user_id: int) -
     return digest.hexdigest()
 
 
-def get_data_readiness(db: Session, user: User) -> dict[str, Any]:
-    """Report evidence-based readiness without initiating automatic predictions."""
-    project_root = Path(__file__).resolve().parents[3]
+def get_ml_readiness(project_root: Path | None = None) -> dict[str, Any]:
+    project_root = project_root or Path(__file__).resolve().parents[3]
     project_root_string = str(project_root)
     if project_root_string not in sys.path:
         sys.path.insert(0, project_root_string)
     from ml.prediction.predict import configured_model_path
 
     model_path = configured_model_path()
-    cache_key = ("data_readiness", str(project_root), _readiness_fingerprint(project_root, model_path, user.id))
-    now = time.monotonic()
-    with _READINESS_CACHE_LOCK:
-        cached = _READINESS_CACHE.get(cache_key)
-        if cached and now - cached[0] < _READINESS_CACHE_TTL_SECONDS:
-            return deepcopy(cached[1])
-
-    weather = _weather_status()
-    hydrology = get_hydrology_status(db)
-    has_prediction_location = db.scalar(
-        select(Prediction.id).where(Prediction.user_id == user.id).limit(1)
-    ) is not None
-    gis = get_gis_data_readiness(project_root)
-    gis["saved_prediction_locations_available"] = has_prediction_location
-
     (
         model,
         _legacy_flood_features,
@@ -300,10 +296,7 @@ def get_data_readiness(db: Session, user: User) -> dict[str, Any]:
             "the backend has no verified runtime feature builder for the current weather/hydrology sources"
         )
     prediction_ready = not prediction_reasons
-    result = {
-        "checked_at": datetime.now(timezone.utc).isoformat(),
-        "sources": {"weather": weather, "hydrology": hydrology, "gis": gis},
-        "historical_data": get_historical_data_readiness(project_root),
+    return {
         "flood_training_data": flood_training_data,
         "ml_model": model,
         "features": features,
@@ -316,6 +309,39 @@ def get_data_readiness(db: Session, user: User) -> dict[str, Any]:
                 else "User-triggered ML inference is not ready: " + "; ".join(prediction_reasons) + "."
             ),
         },
+    }
+
+
+def get_data_readiness(db: Session, user: User) -> dict[str, Any]:
+    """Report evidence-based readiness without initiating automatic predictions."""
+    project_root = Path(__file__).resolve().parents[3]
+    project_root_string = str(project_root)
+    if project_root_string not in sys.path:
+        sys.path.insert(0, project_root_string)
+    from ml.prediction.predict import configured_model_path
+
+    model_path = configured_model_path()
+    cache_key = ("data_readiness", str(project_root), _readiness_fingerprint(project_root, model_path, user.id))
+    now = time.monotonic()
+    with _READINESS_CACHE_LOCK:
+        cached = _READINESS_CACHE.get(cache_key)
+        if cached and now - cached[0] < _READINESS_CACHE_TTL_SECONDS:
+            return deepcopy(cached[1])
+
+    weather = _weather_status()
+    hydrology = get_hydrology_status(db)
+    has_prediction_location = db.scalar(
+        select(Prediction.id).where(Prediction.user_id == user.id).limit(1)
+    ) is not None
+    gis = get_gis_data_readiness(project_root)
+    gis["saved_prediction_locations_available"] = has_prediction_location
+
+    ml_readiness = get_ml_readiness(project_root)
+    result = {
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "sources": {"weather": weather, "hydrology": hydrology, "gis": gis},
+        "historical_data": get_historical_data_readiness(project_root),
+        **ml_readiness,
     }
     with _READINESS_CACHE_LOCK:
         _READINESS_CACHE[cache_key] = (time.monotonic(), result)

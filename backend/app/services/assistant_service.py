@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import json
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -106,7 +108,7 @@ GENERAL_ANSWERS = (
     (("what is a wildfire", "what is a forest fire", "define wildfire"), "A wildfire is an uncontrolled fire in vegetation. Weather, dry fuel, terrain, and ignition sources affect its spread. Follow official evacuation and air-quality instructions."),
     (("preparedness", "prepare for", "emergency kit"), "Disaster preparedness includes knowing local alerts and evacuation guidance, keeping essential medication and supplies accessible, making a household communication plan, and following official instructions."),
     (("gis", "geographic information system"), "GIS (a geographic information system) stores, analyzes, and displays information tied to locations. Disaster teams can use maps to understand hazards, exposed places, and resources."),
-    (("digital twin", "simulation"), "A Digital Twin is a digital representation used to explore how a system may respond to changed assumptions. DisasterGuard's what-if simulation is a heuristic scenario estimate, not a physical forecast or a trained ML prediction."),
+    (("digital twin", "simulation"), "DisasterGuard's Digital Twin is a deterministic illustrative what-if visualization using user-supplied rainfall inputs. It is not a physics-based model, real-time forecast, flood-extent calculation, or trained ML prediction."),
     (("shap",), "SHAP (SHapley Additive exPlanations) attributes a model prediction across its input features. DisasterGuard only provides SHAP contributions when a compatible trained model artifact is available; it does not invent explanations when the model is unavailable."),
     (("machine learning", " ml ", "model"), "Machine learning fits a model to examples and uses the learned patterns on new inputs. A risk model is only meaningful when its features, labels, training data, and evaluation are valid and representative."),
     (("dashboard", "ready mean", "readiness"), "The dashboard reports component readiness from stored source observations and configured model/feature availability. READY is specific to each component; it is not an official warning or a guarantee that a hazard will occur."),
@@ -257,6 +259,7 @@ def _request_provider(
     history: list[dict[str, Any]] | None,
     category: str,
     context: str | None = None,
+    regional_context: str | None = None,
     sources: list[dict[str, str]] | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     try:
@@ -264,6 +267,7 @@ def _request_provider(
             question,
             history=history,
             context=context,
+            regional_context=regional_context,
         )
     except AssistantProviderNotConfigured:
         logger.warning("General-purpose assistant provider is selected but not configured.")
@@ -287,6 +291,371 @@ def _request_provider(
         "assistant_unavailable",
         "The local model returned an empty answer. Check the Ollama model/runtime, then retry.",
     )
+
+
+def _context_text(value: Any, *, limit: int, default: str = "") -> str:
+    if not isinstance(value, str):
+        return default
+    return "".join(character for character in value if character.isprintable()).strip()[:limit]
+
+
+def _context_measurements(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+    measurements = []
+    for item in value[:20]:
+        if not isinstance(item, dict):
+            continue
+        measurement = {
+            "name": _context_text(item.get("name"), limit=80, default="measurement"),
+            "value": item.get("value"),
+            "unit": _context_text(item.get("unit"), limit=24),
+        }
+        number = measurement["value"]
+        if number is not None and (
+            isinstance(number, bool)
+            or not isinstance(number, (int, float))
+            or not math.isfinite(number)
+        ):
+            measurement["value"] = None
+        measurements.append(measurement)
+    return measurements
+
+
+def _sanitize_regional_context(context: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(context, dict):
+        return None
+    location = context.get("selected_location")
+    if not isinstance(location, dict):
+        return None
+    raw_coordinates = location.get("coordinates")
+    coordinates = None
+    if isinstance(raw_coordinates, dict):
+        latitude = raw_coordinates.get("latitude")
+        longitude = raw_coordinates.get("longitude")
+        if (
+            isinstance(latitude, (int, float))
+            and not isinstance(latitude, bool)
+            and math.isfinite(latitude)
+            and -90 <= latitude <= 90
+            and isinstance(longitude, (int, float))
+            and not isinstance(longitude, bool)
+            and math.isfinite(longitude)
+            and -180 <= longitude <= 180
+        ):
+            coordinates = {
+                "latitude": latitude,
+                "longitude": longitude,
+                "coordinate_reference_system": "OGC:CRS84",
+            }
+
+    safe: dict[str, Any] = {
+        "selected_location": {
+            "name": _context_text(location.get("name"), limit=120, default="Selected coordinates"),
+            "country": _context_text(location.get("country"), limit=80),
+            "coordinates": coordinates,
+        },
+        "weather_current": {},
+        "hydrology": {},
+        "historical_event_aggregate": {},
+        "earthquake_events": {},
+    }
+
+    weather = context.get("weather_current")
+    if isinstance(weather, dict):
+        safe["weather_current"] = {
+            "status": _context_text(weather.get("status"), limit=40, default="UNAVAILABLE"),
+            "kind": _context_text(weather.get("kind"), limit=40),
+            "measurement_basis": _context_text(weather.get("measurement_basis"), limit=40),
+            "source": _context_text(weather.get("source"), limit=120, default="Open-Meteo"),
+            "observation_time": _context_text(weather.get("observation_time"), limit=64) or None,
+            "fetched_at": _context_text(weather.get("fetched_at"), limit=64) or None,
+            "data_age_seconds": weather.get("data_age_seconds"),
+            "measurements": _context_measurements(weather.get("measurements")),
+        }
+        age = safe["weather_current"]["data_age_seconds"]
+        if age is not None and (
+            isinstance(age, bool) or not isinstance(age, (int, float))
+            or not math.isfinite(age) or age < 0
+        ):
+            safe["weather_current"]["data_age_seconds"] = None
+
+    hydrology = context.get("hydrology")
+    if isinstance(hydrology, dict):
+        records = []
+        raw_records = hydrology.get("records")
+        if isinstance(raw_records, list):
+            for record in raw_records[:5]:
+                if not isinstance(record, dict):
+                    continue
+                records.append({
+                    "source": _context_text(record.get("source"), limit=120, default="Source unavailable"),
+                    "station_identifier": _context_text(record.get("station_identifier"), limit=120),
+                    "station_name": _context_text(record.get("station_name"), limit=120, default="Station name unavailable"),
+                    "observation_time": _context_text(record.get("observation_time"), limit=64) or None,
+                    "freshness_status": _context_text(record.get("freshness_status"), limit=40, default="freshness unavailable"),
+                    "measurements": _context_measurements(record.get("measurements")),
+                })
+        safe["hydrology"] = {
+            "status": _context_text(hydrology.get("status"), limit=40, default="UNAVAILABLE"),
+            "source": _context_text(hydrology.get("source"), limit=120, default="NWDP/NWIC CWC"),
+            "records": records,
+        }
+
+    historical = context.get("historical_event_aggregate")
+    if isinstance(historical, dict):
+        count = historical.get("event_count")
+        safe["historical_event_aggregate"] = {
+            "status": _context_text(historical.get("status"), limit=40, default="UNAVAILABLE"),
+            "scope": _context_text(historical.get("scope"), limit=40),
+            "country": _context_text(historical.get("country"), limit=80),
+            "event_count": count if isinstance(count, int) and not isinstance(count, bool) and count >= 0 else None,
+        }
+
+    earthquakes = context.get("earthquake_events")
+    if isinstance(earthquakes, dict):
+        events = []
+        raw_events = earthquakes.get("records")
+        if isinstance(raw_events, list):
+            for event in raw_events[:5]:
+                if not isinstance(event, dict):
+                    continue
+                magnitude = event.get("magnitude")
+                if (
+                    isinstance(magnitude, bool)
+                    or not isinstance(magnitude, (int, float))
+                    or not math.isfinite(magnitude)
+                ):
+                    magnitude = None
+                events.append({
+                    "place": _context_text(event.get("place"), limit=160, default="Place unavailable"),
+                    "magnitude": magnitude,
+                    "event_time": _context_text(event.get("event_time"), limit=64) or None,
+                })
+        safe["earthquake_events"] = {
+            "status": _context_text(earthquakes.get("status"), limit=40, default="UNAVAILABLE"),
+            "retrieved_at": _context_text(earthquakes.get("retrieved_at"), limit=64) or None,
+            "records": events,
+        }
+    return safe
+
+
+def _regional_context_prompt(context: dict[str, Any] | None) -> str | None:
+    context = _sanitize_regional_context(context)
+    if not isinstance(context, dict):
+        return None
+    location = context.get("selected_location")
+    if not isinstance(location, dict):
+        return None
+
+    safe_context: dict[str, Any] = {
+        "selected_location": {
+            "name": str(location.get("name") or "Selected coordinates")[:120],
+            "country": str(location.get("country") or "")[:80],
+            "coordinates": location.get("coordinates"),
+        },
+        "weather_current": {},
+        "hydrology": {},
+        "historical_event_aggregate": {},
+        "earthquake_events": {},
+    }
+    weather = context.get("weather_current")
+    if isinstance(weather, dict):
+        safe_context["weather_current"] = {
+            key: weather.get(key)
+            for key in ("status", "kind", "measurement_basis", "source", "observation_time", "fetched_at", "data_age_seconds", "measurements")
+            if key in weather
+        }
+    for domain in ("hydrology", "historical_event_aggregate", "earthquake_events"):
+        item = context.get(domain)
+        if isinstance(item, dict):
+            safe_context[domain] = {
+                key: item.get(key)
+                for key in (
+                    "status", "source", "scope", "retrieved_at", "records",
+                    "event_count", "country", "missing_data",
+                )
+                if key in item
+            }
+    try:
+        return json.dumps(safe_context, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError):
+        return None
+
+
+def _regional_context_answer(question: str, context: dict[str, Any]) -> dict[str, Any] | None:
+    context = _sanitize_regional_context(context)
+    if not isinstance(context, dict):
+        return None
+    location = context.get("selected_location")
+    if not isinstance(location, dict):
+        return None
+    location_name = str(location.get("name") or "Selected coordinates")[:120]
+    normalized = question.casefold()
+    weather = context.get("weather_current") if isinstance(context.get("weather_current"), dict) else {}
+    hydrology = context.get("hydrology") if isinstance(context.get("hydrology"), dict) else {}
+    historical = context.get("historical_event_aggregate") if isinstance(context.get("historical_event_aggregate"), dict) else {}
+    earthquakes = context.get("earthquake_events") if isinstance(context.get("earthquake_events"), dict) else {}
+
+    if _matches(normalized, ("weather", "rainfall", "temperature", "wind", "precipitation")):
+        measurements = weather.get("measurements")
+        rendered = []
+        if isinstance(measurements, list):
+            for item in measurements:
+                if not isinstance(item, dict):
+                    continue
+                value = item.get("value")
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                    continue
+                name = str(item.get("name") or "measurement")[:80]
+                unit = str(item.get("unit") or "")[:24]
+                rendered.append(f"{name}: {value:g}{f' {unit}' if unit else ''}")
+        source = str(weather.get("source") or "Open-Meteo")[:120]
+        status = str(weather.get("status") or "UNAVAILABLE")[:40]
+        if not rendered:
+            answer = (
+                f"For {location_name}, the current weather estimate status is {status}; no usable measurement "
+                "was supplied. I will not substitute data from another location. This is not a forecast or "
+                "flood-risk prediction."
+            )
+        else:
+            answer = (
+                f"For {location_name}, {source} reports a model-derived current estimate ({status}): "
+                f"{'; '.join(rendered)}. Observation time: {weather.get('observation_time') or 'unavailable'}; "
+                f"fetched at: {weather.get('fetched_at') or 'unavailable'}. This is not a direct local-station "
+                "reading, forecast, or flood-risk prediction."
+            )
+            if status == "STALE":
+                answer += " The observation is marked stale and should not be treated as current."
+        sources = [{"title": "Open-Meteo", "url": "https://open-meteo.com/"}]
+        if _matches(normalized, ("hydrology", "river", "water level", "discharge", "cwc")):
+            records = hydrology.get("records")
+            records = records if isinstance(records, list) else []
+            details = []
+            for record in records[:5]:
+                if not isinstance(record, dict):
+                    continue
+                measurements = record.get("measurements")
+                values = []
+                if isinstance(measurements, list):
+                    for measurement in measurements:
+                        if not isinstance(measurement, dict):
+                            continue
+                        value = measurement.get("value")
+                        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                            continue
+                        name = str(measurement.get("name") or "measurement")[:80]
+                        unit = str(measurement.get("unit") or "")[:24]
+                        values.append(f"{name}: {value:g}{f' {unit}' if unit else ''}")
+                station = str(record.get("station_name") or "Station name unavailable")[:120]
+                details.append(
+                    f"{station} ({record.get('freshness_status') or 'freshness unavailable'}), "
+                    f"observed {record.get('observation_time') or 'time unavailable'}: "
+                    f"{'; '.join(values) if values else 'no usable measurements'}"
+                )
+            hydrology_status = str(hydrology.get("status") or "UNAVAILABLE")[:40]
+            hydrology_source = str(hydrology.get("source") or "NWDP/NWIC CWC")[:120]
+            answer += (
+                f" Stored hydrology status is {hydrology_status} from {hydrology_source}. "
+                + ("; ".join(details) if details else "No location-matched stored hydrology observation was supplied; no substitute station is used.")
+            )
+            sources.append({"title": "Stored regional hydrology observations"})
+        return _response(
+            "live_system_data",
+            answer,
+            sources=sources,
+        )
+
+    if _matches(normalized, ("hydrology", "river", "water level", "discharge", "cwc")):
+        records = hydrology.get("records")
+        records = records if isinstance(records, list) else []
+        details = []
+        for record in records[:5]:
+            if not isinstance(record, dict):
+                continue
+            measurements = record.get("measurements")
+            values = []
+            if isinstance(measurements, list):
+                for measurement in measurements:
+                    if not isinstance(measurement, dict):
+                        continue
+                    value = measurement.get("value")
+                    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                        continue
+                    name = str(measurement.get("name") or "measurement")[:80]
+                    unit = str(measurement.get("unit") or "")[:24]
+                    values.append(f"{name}: {value:g}{f' {unit}' if unit else ''}")
+            station = str(record.get("station_name") or "Station name unavailable")[:120]
+            details.append(
+                f"{station} ({record.get('freshness_status') or 'freshness unavailable'}), "
+                f"observed {record.get('observation_time') or 'time unavailable'}: "
+                f"{'; '.join(values) if values else 'no usable measurements'}"
+            )
+        status = str(hydrology.get("status") or "UNAVAILABLE")[:40]
+        source = str(hydrology.get("source") or "NWDP/NWIC CWC")[:120]
+        answer = (
+            f"For {location_name}, stored hydrology status is {status} from {source}. "
+            + ("; ".join(details) if details else "No location-matched stored hydrology observation was supplied; no substitute station is used.")
+            + " These are observations, not a forecast or flood-risk prediction."
+        )
+        return _response(
+            "live_system_data",
+            answer,
+            sources=[{"title": "Stored regional hydrology observations"}],
+        )
+
+    if _matches(normalized, ("earthquake", "usgs", "comcat")):
+        records = earthquakes.get("records")
+        records = records if isinstance(records, list) else []
+        events = [
+            f"{str(item.get('place') or 'Place unavailable')[:160]}: magnitude "
+            f"{item.get('magnitude') if item.get('magnitude') is not None else 'unavailable'}, "
+            f"event time {item.get('event_time') or 'unavailable'}"
+            for item in records[:5]
+            if isinstance(item, dict)
+        ]
+        status = str(earthquakes.get("status") or "UNAVAILABLE")[:40]
+        answer = (
+            f"USGS ComCat status for the selected regional query around {location_name}: {status}; "
+            f"retrieved {earthquakes.get('retrieved_at') or 'time unavailable'}. "
+            + ("; ".join(events) if events else "No event records were supplied for this query; an empty query does not prove no earthquake or impact occurred.")
+            + " Catalog events are not impact assessments or warnings."
+        )
+        return _response(
+            "live_system_data",
+            answer,
+            sources=[{"title": "USGS ComCat", "url": "https://earthquake.usgs.gov/"}],
+        )
+
+    if _matches(normalized, ("historical", "em-dat", "past disaster", "past flood")):
+        count = historical.get("event_count")
+        country = str(historical.get("country") or location.get("country") or "selected country")[:80]
+        if isinstance(count, int) and not isinstance(count, bool):
+            answer = (
+                f"The available historical context contains {count} EM-DAT record(s) for {country}. "
+                "This is a country-level aggregate, not a selected-location event history or a current warning."
+            )
+        else:
+            answer = (
+                f"No exact-country historical aggregate was supplied for {location_name}. "
+                "The assistant will not substitute another country's records."
+            )
+        return _response(
+            "live_system_data",
+            answer,
+            sources=[{"title": "EM-DAT historical country aggregates", "url": "https://www.emdat.be/"}],
+        )
+
+    if _matches(normalized, ("flood risk", "current risk", "imminent", "warning", "should i evacuate")):
+        return _response(
+            "live_system_data",
+            f"DisasterGuard cannot determine or predict imminent flood danger for {location_name}. "
+            f"Available weather status: {weather.get('status') or 'NOT_CHECKED'}; hydrology status: "
+            f"{hydrology.get('status') or 'NOT_CHECKED'}. These observations do not establish flood risk, "
+            "and no validated local warning feed or flood model is available. Follow official local authorities.",
+            sources=[{"title": "Official local emergency services"}],
+        )
+    return None
 
 
 def _current_risk_observations(location: str, db: Session) -> str:
@@ -804,13 +1173,24 @@ def _format_live(question: str, db: Session, user: User) -> str:
     return f"Current component readiness: {statuses}. Checked at {readiness['checked_at']}."
 
 
-def answer_question(question: str, db: Session, user: User, history: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+def answer_question(
+    question: str,
+    db: Session,
+    user: User,
+    history: list[dict[str, Any]] | None = None,
+    regional_context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Answer general or project-specific disaster-management questions without fabricating values."""
     normalized = re.sub(r"\s+", " ", question.strip().lower())
     if not normalized:
         raise ValueError("Enter a question.")
 
     intent = _classify_question_intent(normalized)
+    regional_context = _sanitize_regional_context(regional_context)
+    regional_answer = _regional_context_answer(question, regional_context or {})
+    if regional_answer:
+        return regional_answer
+    regional_prompt = _regional_context_prompt(regional_context)
 
     if intent == "historical_risk":
         location = _extract_question_location(question) or _extract_context_location(history)
@@ -865,6 +1245,7 @@ def answer_question(question: str, db: Session, user: User, history: list[dict[s
             question,
             history=history,
             context=context,
+            regional_context=regional_prompt,
             category="project_information",
             sources=sources,
         )
@@ -884,6 +1265,7 @@ def answer_question(question: str, db: Session, user: User, history: list[dict[s
         generated, provider_error = _request_provider(
             question,
             history=history,
+            regional_context=regional_prompt,
             category="general_knowledge",
         )
         if generated:
@@ -1030,6 +1412,7 @@ def answer_question(question: str, db: Session, user: User, history: list[dict[s
         generated, provider_error = _request_provider(
             question,
             history=history,
+            regional_context=regional_prompt,
             category="general_knowledge",
         )
         if generated:

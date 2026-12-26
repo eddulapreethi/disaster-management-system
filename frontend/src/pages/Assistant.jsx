@@ -1,5 +1,9 @@
 import { useEffect, useState } from 'react'
 import { apiPost } from '../services/api'
+import { apiGet } from '../services/api'
+import LocationSearchField from '../components/LocationSearchField'
+import { fetchRegionalContext } from '../services/regionalContextService'
+import { shouldAttachRegionalContext } from '../services/assistantContext'
 import {
   clearAssistantConversation,
   getAssistantStorage,
@@ -24,17 +28,59 @@ function formatMessageText(text) {
 }
 
 export default function Assistant() {
+  const [assistantLocation, setAssistantLocation] = useState(null)
   const [messages, setMessages] = useState(() => loadAssistantConversation(getAssistantStorage()))
   const [question, setQuestion] = useState(() => loadAssistantDraft(getAssistantStorage()))
+  const [assistantStatus, setAssistantStatus] = useState(null)
+  const [regionalContext, setRegionalContext] = useState(null)
+  const [regionalContextLoading, setRegionalContextLoading] = useState(false)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [failedQuestion, setFailedQuestion] = useState('')
   const [historySaveError, setHistorySaveError] = useState(false)
   const [draftSaveError, setDraftSaveError] = useState(false)
+  const regionalContextMatchesLocation = !assistantLocation
+    ? regionalContext?.selected_location == null
+    : regionalContext?.selected_location?.coordinates?.latitude === assistantLocation.latitude
+      && regionalContext?.selected_location?.coordinates?.longitude === assistantLocation.longitude
 
   useEffect(() => {
     setHistorySaveError(!saveAssistantConversation(getAssistantStorage(), messages))
   }, [messages])
+
+  useEffect(() => {
+    const controller = new AbortController()
+    apiGet('/assistant/status', { signal: controller.signal })
+      .then(status => {
+        if (!controller.signal.aborted) setAssistantStatus(status)
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setAssistantStatus({
+            status: 'unavailable',
+            message: 'Local assistant status could not be checked.',
+          })
+        }
+      })
+    return () => controller.abort()
+  }, [])
+
+  useEffect(() => {
+    const controller = new AbortController()
+    setRegionalContext(null)
+    setRegionalContextLoading(Boolean(assistantLocation))
+    fetchRegionalContext(assistantLocation, { signal: controller.signal })
+      .then(context => {
+        if (!controller.signal.aborted) setRegionalContext(context)
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setRegionalContext(null)
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setRegionalContextLoading(false)
+      })
+    return () => controller.abort()
+  }, [assistantLocation?.latitude, assistantLocation?.longitude])
 
   function startNewConversation() {
     setHistorySaveError(!clearAssistantConversation(getAssistantStorage()))
@@ -58,7 +104,6 @@ export default function Assistant() {
       historyMessages.pop()
     }
     const recentHistory = historyMessages.slice(-8)
-
     if (!retry) setMessages(current => [...current, nextUserMessage])
     setQuestion('')
     setDraftSaveError(!saveAssistantDraft(getAssistantStorage(), ''))
@@ -67,7 +112,17 @@ export default function Assistant() {
     try {
       const response = await apiPost(
         '/assistant/chat',
-        { question: submitted, history: recentHistory },
+        {
+          question: submitted,
+          history: recentHistory,
+          regional_context: (
+            regionalContextMatchesLocation
+            && !regionalContextLoading
+            && shouldAttachRegionalContext(submitted, assistantLocation)
+          )
+            ? regionalContext
+            : null,
+        },
         { timeoutMs: 125000 },
       )
       if (response.category === 'assistant_unavailable') {
@@ -84,6 +139,13 @@ export default function Assistant() {
           category: response.category,
           disclaimer: response.disclaimer,
           sources: response.sources || [],
+          locationName: (
+            regionalContextMatchesLocation
+            && !regionalContextLoading
+            && shouldAttachRegionalContext(submitted, assistantLocation)
+          )
+            ? regionalContext?.selected_location?.name || null
+            : null,
         },
       ])
       setFailedQuestion('')
@@ -102,13 +164,34 @@ export default function Assistant() {
   return (
     <div>
       <h2 className="title">DisasterGuard assistant</h2>
-      <p className="sub">Ask general questions or about DisasterGuard. Open-ended answers use the local Ollama model; project data is answered from stored records. It is not an emergency authority.</p>
+      <p className="sub">Ask general questions without selecting a location, or explicitly add an optional assistant-only location for relevant current regional-data questions. The assistant does not perform flood prediction, issue warnings, or contact emergency services.</p>
+      <section className="card" aria-label="Assistant data context">
+        <div className="sectitle">Optional assistant location and local model</div>
+        <LocationSearchField
+          value={assistantLocation}
+          onChange={setAssistantLocation}
+          label="Optional location context for this assistant only"
+          showMap={false}
+        />
+        <p className="explain">
+          {regionalContextLoading
+            ? 'Regional context is loading independently. You can continue asking general questions; no location data is attached until relevant context is ready.'
+            : regionalContext?.selected_location
+              ? `Optional context: ${regionalContext.selected_location.name}. Weather ${regionalContext.weather_current.status}; hydrology ${regionalContext.hydrology.status}; USGS ${regionalContext.earthquake_events.status}. Context is attached only to questions about relevant current or regional data.`
+              : 'No assistant location selected. General and project questions remain available; the assistant will not use the dashboard or map selection implicitly.'}
+        </p>
+        <p className="explain" role="status">
+          Ollama status: {assistantStatus?.status || 'checking'} · {assistantStatus?.model || 'configured model unavailable'}
+          {assistantStatus?.message ? ` — ${assistantStatus.message}` : ''}
+        </p>
+      </section>
       <button className="btn-outline" type="button" onClick={startNewConversation} disabled={loading}>New conversation</button>
       <section className="chatwrap" aria-label="DisasterGuard assistant chat">
         <div className="chatlog" aria-live="polite">
           {messages.map((message, index) => (
             <div className={`msg ${message.role === 'user' ? 'user' : 'bot'}`} key={`${index}-${message.role}`}>
               {message.category && <strong className="chat-category">{message.category.replaceAll('_', ' ')}</strong>}
+              {message.locationName && <small className="explain">Regional context: {message.locationName}</small>}
               <div style={{ whiteSpace: 'pre-wrap' }}>{formatMessageText(message.text)}</div>
               {message.sources && message.sources.length > 0 && (
                 <div style={{ marginTop: '0.75rem' }}>

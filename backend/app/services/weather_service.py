@@ -386,7 +386,16 @@ def _collect_weather_cycle() -> dict[str, Any]:
         records = _fetch_batch(locations)
     except Exception as error:
         logger.exception("Weather response validation or fetch failed.")
-        failures = [{"location": str(location["name"]), "error": "Weather source request or response validation failed."} for location in locations]
+        timed_out = "timeout" in str(error).lower() or "timed out" in str(error).lower()
+        failure_message = (
+            "Weather source request timed out."
+            if timed_out
+            else "Weather source request or response validation failed."
+        )
+        failures = [
+            {"location": str(location["name"]), "error": failure_message}
+            for location in locations
+        ]
 
     if failures:
         finished_at = datetime.now(timezone.utc)
@@ -563,20 +572,29 @@ def get_weather_status() -> dict[str, Any]:
         message = freshness_message
 
     if collector.get("failed_locations"):
-        collection_status = "ERROR"
-        collection_message = "The latest weather collection attempt failed."
+        latest_error = collector["failed_locations"][0].get("error", "")
+        collection_status = "TIMEOUT" if "timed out" in latest_error.lower() else "ERROR"
+        collection_message = latest_error or "The latest weather collection attempt failed."
     elif collector.get("last_successful_fetch_at"):
-        collection_status = "SUCCESS"
-        collection_message = "The latest weather collection cycle completed successfully."
+        if collector.get("stored_observations", 0):
+            collection_status = "SUCCESS_WITH_NEW_DATA"
+            collection_message = "The latest weather collection cycle stored new observations."
+        else:
+            collection_status = "SUCCESS_NO_NEW_DATA"
+            collection_message = (
+                "The provider request succeeded, but it returned no observation not already stored."
+            )
     elif latest:
-        collection_status = "SUCCESS"
+        collection_status = "NOT_RUN"
         collection_message = (
-            "The stored observation has a recorded fetch timestamp; no collection attempt "
-            "has been observed in this process."
+            "A stored observation is available, but this process has not recorded a collection attempt."
         )
     else:
         collection_status = "UNAVAILABLE"
         collection_message = "No successful weather collection cycle has been recorded."
+
+    if latest is None and collection_status == "TIMEOUT":
+        status = "TIMEOUT"
 
     return {
         "source": latest.source if latest else "open-meteo",
@@ -596,6 +614,11 @@ def get_weather_status() -> dict[str, Any]:
         "measurement_units": WEATHER_MEASUREMENT_UNITS,
         "last_checked": _mark_utc_offset(collector.get("last_cycle_finished_at")),
         "last_successful_fetch": _mark_utc_offset(collector.get("last_successful_fetch_at")),
+        "latest_error": (
+            collector.get("failed_locations", [{}])[0].get("error")
+            if collector.get("failed_locations")
+            else None
+        ),
         "max_age_seconds": max_age_seconds,
         "poll_interval_seconds": collector.get("interval_seconds", DEFAULT_POLL_INTERVAL_SECONDS),
         "collector": collector,

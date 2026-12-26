@@ -28,7 +28,8 @@ router = APIRouter(prefix="/predictions", tags=["predictions"])
     description=(
         "Flood requests remain unavailable with HTTP 503 until validated model readiness is established. "
         "Current wildfire and storm responses use unvalidated demonstrator heuristics; they are not "
-        "calibrated forecasts, warnings, or operational hazard monitoring."
+        "calibrated forecasts, warnings, or operational hazard monitoring. Unvalidated heuristic "
+        "results do not generate alerts."
     ),
 )
 def predict(
@@ -42,24 +43,25 @@ def predict(
         raise HTTPException(status_code=503, detail=str(error)) from error
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
-    project_root = str(Path(__file__).resolve().parents[3])
-    if project_root not in sys.path:
-        sys.path.insert(0, project_root)
-    from alerts.alert_rules import get_minimum_alert_score
-    from alerts.alert_generator import generate_alert
-
-    alert, _decision = generate_alert(
-        {
-            "disaster_type": prediction.disaster_type,
-            "risk_score": prediction.risk_score,
-            "latitude": prediction.latitude,
-            "longitude": prediction.longitude,
-        },
-        minimum_alert_score=get_minimum_alert_score(),
-    )
     saved_alert = None
-    if alert is not None:
-        saved_alert = create_alert(db, user, AlertCreate(**alert.to_backend_payload()))
+    if details.get("model_source") == "trained_model":
+        project_root = str(Path(__file__).resolve().parents[3])
+        if project_root not in sys.path:
+            sys.path.insert(0, project_root)
+        from alerts.alert_rules import get_minimum_alert_score
+        from alerts.alert_generator import generate_alert
+
+        alert, _decision = generate_alert(
+            {
+                "disaster_type": prediction.disaster_type,
+                "risk_score": prediction.risk_score,
+                "latitude": prediction.latitude,
+                "longitude": prediction.longitude,
+            },
+            minimum_alert_score=get_minimum_alert_score(),
+        )
+        if alert is not None:
+            saved_alert = create_alert(db, user, AlertCreate(**alert.to_backend_payload()))
     return {
         "prediction": prediction,
         "recommendations": get_recommendations(data.disaster_type, prediction.risk_level),

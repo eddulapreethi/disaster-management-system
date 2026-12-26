@@ -184,8 +184,16 @@ class HydrologyServiceTests(unittest.TestCase):
             second_cycle = service.collect_hydrology_cycle()
             with self.session_factory() as db:
                 observations_after = list(db.scalars(select(HydrologicalObservation)).all())
+                status = get_hydrology_status(db)
             self.assertEqual(len(observations_after), 3)
             self.assertEqual(second_cycle["sources"][0]["received"], 0)
+            water_status = next(
+                source
+                for source in status["sources"]
+                if source["source"] == service._source_name(WATER_RESOURCE)
+            )
+            self.assertEqual(water_status["status"], "STALE")
+            self.assertEqual(water_status["collection_status"], "SUCCESS_NO_NEW_DATA")
 
     def test_provider_failure_is_recorded_without_crashing_cycle(self) -> None:
         with patch.object(service, "configured_resources", return_value=[WATER_RESOURCE]), patch.object(
@@ -198,6 +206,30 @@ class HydrologyServiceTests(unittest.TestCase):
             self.assertEqual(state.status, "ERROR")
             self.assertIn("provider unavailable", state.last_error)
             self.assertIsNone(db.scalar(select(HydrologicalObservation.id)))
+            status = get_hydrology_status(db)
+        water_status = next(
+            source
+            for source in status["sources"]
+            if source["source"] == service._source_name(WATER_RESOURCE)
+        )
+        self.assertEqual(water_status["status"], "UNAVAILABLE")
+        self.assertEqual(water_status["collection_status"], "ERROR")
+
+    def test_provider_timeout_is_distinct_from_unavailable_observations(self) -> None:
+        with patch.object(service, "configured_resources", return_value=[WATER_RESOURCE]), patch.object(
+            service, "_request_page", side_effect=RuntimeError("NWDP request timed out.")
+        ):
+            service.collect_hydrology_cycle()
+
+        with self.session_factory() as db:
+            status = get_hydrology_status(db)
+
+        source = status["sources"][0]
+        self.assertEqual(source["status"], "TIMEOUT")
+        self.assertEqual(source["freshness_status"], "UNAVAILABLE")
+        self.assertEqual(source["collection_status"], "TIMEOUT")
+        self.assertEqual(status["status"], "TIMEOUT")
+        self.assertEqual(HydrologyStatusResponse.model_validate(status).status, "TIMEOUT")
 
     def test_no_observations_report_unavailable_readiness(self) -> None:
         with self.session_factory() as db:

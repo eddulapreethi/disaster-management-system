@@ -81,8 +81,8 @@ function locationQuery(location, startDate, endDate) {
   })
 }
 
-export async function fetchSatelliteStatus() {
-  const status = await apiGet('/satellite/status')
+export async function fetchSatelliteStatus(options = {}) {
+  const status = await apiGet('/satellite/status', options)
   if (
     status?.authentication_status !== 'AUTHENTICATED'
     || status.catalog_search_status !== 'NOT_CHECKED'
@@ -94,9 +94,9 @@ export async function fetchSatelliteStatus() {
   return status
 }
 
-export async function searchSentinel2Catalog(location, { startDate, endDate } = {}) {
+export async function searchSentinel2Catalog(location, { startDate, endDate, ...options } = {}) {
   const query = locationQuery(location, startDate, endDate)
-  const result = await apiGet(`/satellite/search/sentinel-2?${query}`)
+  const result = await apiGet(`/satellite/search/sentinel-2?${query}`, options)
   if (
     !Array.isArray(result?.features)
     || result.catalog_search_status !== 'COMPLETED'
@@ -114,6 +114,7 @@ export async function fetchSentinel2Scene(location, {
   width = 128,
   height = 128,
   timeoutMs = 120_000,
+  signal,
 } = {}) {
   const selectedLocation = normalizeLocation(location)
   validateDateRange(startDate, endDate)
@@ -124,7 +125,7 @@ export async function fetchSentinel2Scene(location, {
   const query = locationQuery(selectedLocation, startDate, endDate)
   query.set('width', String(width))
   query.set('height', String(height))
-  const response = await apiGetBlob(`/satellite/scene/sentinel-2?${query}`, { timeoutMs })
+  const response = await apiGetBlob(`/satellite/scene/sentinel-2?${query}`, { timeoutMs, signal })
   const contentType = response.headers.get('content-type') || ''
   if (!contentType.toLowerCase().startsWith('image/tiff')) {
     throw new Error('Satellite service returned an unsupported image format.')

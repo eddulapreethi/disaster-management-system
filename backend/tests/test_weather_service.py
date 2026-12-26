@@ -65,6 +65,9 @@ class WeatherServiceTests(unittest.TestCase):
         self.assertEqual(second_result["stored_observations"], 0)
         self.assertEqual(second_result["duplicates_skipped"], 2)
         self.assertEqual(service.get_latest_observations()[0].source, "open-meteo")
+        status = service.get_weather_status()
+        self.assertEqual(status["collection_status"], "SUCCESS_NO_NEW_DATA")
+        self.assertEqual(status["freshness_status"], "READY")
 
     def test_parse_location_response_normalizes_open_meteo_fields_and_timestamps(self) -> None:
         payload = {
@@ -281,6 +284,23 @@ class WeatherServiceTests(unittest.TestCase):
         self.assertEqual(rows, [])
         self.assertTrue(result["failed_locations"])
         self.assertEqual(result["stored_observations"], 0)
+        self.assertEqual(service.get_weather_status()["collection_status"], "ERROR")
+
+    def test_weather_timeout_is_distinct_from_unavailable_observations(self) -> None:
+        with patch.object(
+            service,
+            "configured_locations",
+            return_value=[{"name": "Kochi", "latitude": 9.9, "longitude": 76.2}],
+        ), patch.object(
+            service, "_fetch_batch", side_effect=RuntimeError("Open-Meteo request timed out.")
+        ):
+            service.collect_weather_cycle()
+
+        status = service.get_weather_status()
+        self.assertEqual(status["status"], "TIMEOUT")
+        self.assertEqual(status["freshness_status"], "UNAVAILABLE")
+        self.assertEqual(status["collection_status"], "TIMEOUT")
+        self.assertEqual(status["latest_error"], "Weather source request timed out.")
 
     def test_weather_status_uses_stored_observation_freshness(self) -> None:
         observation = WeatherObservation(
@@ -320,7 +340,7 @@ class WeatherServiceTests(unittest.TestCase):
             status = service.get_weather_status()
         self.assertEqual(status["status"], "READY")
         self.assertEqual(status["freshness_status"], "READY")
-        self.assertEqual(status["collection_status"], "SUCCESS")
+        self.assertEqual(status["collection_status"], "NOT_RUN")
         self.assertTrue(status["last_observation"].endswith("Z"))
         self.assertNotEqual(status["observation_fetched_at"], status["last_observation"])
         self.assertEqual(status["latitude"], 9.9312)
@@ -392,6 +412,15 @@ class WeatherServiceTests(unittest.TestCase):
             status = service.get_weather_status()
             self.assertEqual(status["status"], "UNAVAILABLE")
             self.assertEqual(status["collection_status"], "ERROR")
+
+        with patch.object(service, "get_latest_observations", return_value=[]), patch.object(
+            service,
+            "get_collector_status",
+            return_value={"failed_locations": [{"location": "collector", "error": "Weather source request timed out."}]},
+        ):
+            status = service.get_weather_status()
+            self.assertEqual(status["status"], "TIMEOUT")
+            self.assertEqual(status["collection_status"], "TIMEOUT")
 
     def test_weather_freshness_is_independent_of_collection_failure(self) -> None:
         observation = WeatherObservation(

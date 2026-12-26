@@ -11,7 +11,9 @@ from app.utils.validation import validate_resource_quantity
 
 
 def create_resource(db: Session, data: ResourceCreate) -> Resource:
-    resource = Resource(**data.model_dump())
+    values = data.model_dump()
+    values["status"] = "depleted" if values["quantity"] == 0 else values["status"]
+    resource = Resource(**values)
     db.add(resource)
     db.commit()
     db.refresh(resource)
@@ -30,7 +32,13 @@ def update_resource(db: Session, resource_id: int, data: ResourceUpdate) -> Reso
 
     changes = data.model_dump(exclude_unset=True)
     if "quantity" in changes:
-        changes["status"] = "depleted" if changes["quantity"] == 0 else "available"
+        changes["status"] = (
+            "depleted"
+            if changes["quantity"] == 0
+            else changes.get("status", resource.status)
+        )
+    elif "status" in changes and resource.quantity == 0:
+        changes["status"] = "depleted"
     for field, value in changes.items():
         setattr(resource, field, value)
     db.commit()

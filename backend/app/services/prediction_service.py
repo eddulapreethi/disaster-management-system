@@ -92,14 +92,6 @@ def create_prediction(db: Session, user: User, data: PredictionCreate) -> tuple[
 
 
 def get_recommendations(disaster_type: str, risk_level: str) -> list[str]:
-    if risk_level in {"high", "critical"}:
-        return [
-            "Follow official local emergency instructions.",
-            "Prepare essential medication, water, and identification.",
-            "Move to a safer location if authorities advise evacuation.",
-        ]
-    if disaster_type == "flood":
-        return ["Monitor local weather updates.", "Avoid walking or driving through floodwater."]
-    if disaster_type == "wildfire":
-        return ["Monitor fire and air-quality updates.", "Keep evacuation routes accessible."]
-    return ["Monitor official weather alerts.", "Secure loose objects outdoors."]
+    from app.services.recommendation_service import recommend_actions
+
+    return recommend_actions(disaster_type, risk_level)

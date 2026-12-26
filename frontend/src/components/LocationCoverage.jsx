@@ -15,6 +15,7 @@ export default function LocationCoverage({ location }) {
 
   useEffect(() => {
     let active = true
+    const controller = new AbortController()
     if (!location) {
       setCoverage(null)
       setError('')
@@ -25,17 +26,22 @@ export default function LocationCoverage({ location }) {
     setCoverage(null)
     setError('')
     setLoading(true)
-    fetchLocationCoverage(location)
+    fetchLocationCoverage(location, { signal: controller.signal })
       .then(result => {
         if (active) setCoverage(result)
       })
       .catch(requestError => {
-        if (active) setError(requestError.message || 'Provider coverage could not be checked.')
+        if (active && !controller.signal.aborted) {
+          setError(requestError.message || 'Provider coverage could not be checked.')
+        }
       })
       .finally(() => {
         if (active) setLoading(false)
       })
-    return () => { active = false }
+    return () => {
+      active = false
+      controller.abort()
+    }
   }, [location?.latitude, location?.longitude])
 
   return (
