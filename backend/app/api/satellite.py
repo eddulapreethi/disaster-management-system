@@ -13,10 +13,17 @@ from app.services import copernicus_service
 from app.services.copernicus_service import (
     CopernicusAPIError,
     CopernicusConfigurationError,
+    CopernicusRateLimitError,
     CopernicusSceneNotFoundError,
     is_valid_geotiff,
 )
 from app.services.environmental_normalization_service import normalize_satellite_acquisition
+from app.services.satellite_observation_service import (
+    SatelliteObservationBusyError,
+    SatelliteObservationRateLimitError,
+    SatelliteProcessingError,
+    get_current_satellite_observation,
+)
 from app.utils.authentication import get_current_user
 from app.utils.utc_timestamps import utc_isoformat
 
@@ -33,6 +40,10 @@ class SatelliteFeature(BaseModel):
     cloud_coverage: float | None = None
     platform: str | None = None
     instruments: list[str] | None = None
+    instrument_mode: str | None = None
+    polarizations: list[str] | None = None
+    orbit_state: str | None = None
+    relative_orbit: int | None = None
     bbox: list[float] | None = None
     geometry: dict[str, Any] | None = None
     assets: dict[str, dict[str, Any]] = Field(default_factory=dict)
@@ -147,6 +158,12 @@ def _satellite_search_response(
 
 
 def _raise_service_error(error: Exception) -> HTTPException:
+    if isinstance(error, CopernicusRateLimitError):
+        return HTTPException(
+            status_code=429,
+            headers={"Retry-After": str(error.retry_after_seconds)},
+            detail=str(error),
+        )
     if isinstance(error, CopernicusConfigurationError):
         return HTTPException(status_code=503, detail=str(error))
     if isinstance(error, CopernicusSceneNotFoundError):
@@ -156,6 +173,90 @@ def _raise_service_error(error: Exception) -> HTTPException:
     if isinstance(error, ValueError):
         return HTTPException(status_code=422, detail=str(error))
     return HTTPException(status_code=502, detail="Copernicus service request failed.")
+
+
+@router.get(
+    "/observation/sentinel-1",
+    summary="Screen a Sentinel-1 scene for low-backscatter candidates",
+    description=(
+        "Authenticated, bounded current satellite observation. Acquisition time and Sentinel-1 filters are "
+        "checked against Process tile metadata, but the Process API output is not pinned to the Catalog item ID. "
+        "Any returned geometry is an unvalidated low-backscatter candidate, not a confirmed water or flood extent, future forecast, or ML prediction. "
+        "The cache, coalescing, and protective request budgets are process-local and are not shared across workers."
+    ),
+)
+def sentinel1_observation(
+    latitude: float = Query(ge=-90, le=90, allow_inf_nan=False),
+    longitude: float = Query(ge=-180, le=180, allow_inf_nan=False),
+    lookback_days: int = Query(default=30, ge=1, le=90),
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    try:
+        return get_current_satellite_observation(
+            latitude,
+            longitude,
+            lookback_days=lookback_days,
+            user_id=user.id,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except CopernicusConfigurationError as error:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "status": "UNAVAILABLE",
+                "processing_status": "UNAVAILABLE",
+                "message": str(error),
+            },
+        ) from None
+    except SatelliteObservationBusyError as error:
+        raise HTTPException(
+            status_code=503,
+            headers={"Retry-After": "30"},
+            detail={
+                "status": "UNAVAILABLE",
+                "processing_status": "UNAVAILABLE",
+                "message": str(error),
+            },
+        ) from None
+    except SatelliteObservationRateLimitError as error:
+        raise HTTPException(
+            status_code=429,
+            headers={"Retry-After": str(error.retry_after_seconds)},
+            detail={
+                "status": "UNAVAILABLE",
+                "processing_status": "RATE_LIMITED",
+                "message": str(error),
+            },
+        ) from None
+    except CopernicusRateLimitError as error:
+        raise HTTPException(
+            status_code=429,
+            headers={"Retry-After": str(error.retry_after_seconds)},
+            detail={
+                "status": "UNAVAILABLE",
+                "processing_status": "RATE_LIMITED",
+                "message": str(error),
+            },
+        ) from None
+    except SatelliteProcessingError as error:
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "status": "ERROR",
+                "processing_status": "ERROR",
+                "message": str(error),
+            },
+        ) from None
+    except CopernicusAPIError as error:
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "status": "ERROR",
+                "processing_status": "ERROR",
+                "message": str(error),
+            },
+        ) from None
 
 
 @router.get(

@@ -1,6 +1,12 @@
 import { apiGet } from './api.js'
 import { normalizeLocation } from './location.js'
 
+function isValidDate(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
+  const parsed = new Date(`${value}T00:00:00Z`)
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value
+}
+
 export function createWeatherRequestSequence() {
   let latestRequest = 0
   return {
@@ -17,13 +23,13 @@ export function createWeatherRequestSequence() {
   }
 }
 
-export async function fetchOnDemandWeather(location, { signal } = {}) {
+export async function fetchOnDemandWeather(location, { signal, includeForecast = false } = {}) {
   const selectedLocation = normalizeLocation(location)
   const query = new URLSearchParams({
     latitude: String(selectedLocation.latitude),
     longitude: String(selectedLocation.longitude),
   })
-  const reading = await apiGet(`/weather/current?${query}`, { signal })
+  const reading = await apiGet(`/weather/${includeForecast ? 'assessment' : 'current'}?${query}`, { signal })
   const requiredMeasurements = {
     temperature_c: reading.temperature_c,
     precipitation_mm: reading.precipitation_mm,
@@ -56,6 +62,25 @@ export async function fetchOnDemandWeather(location, { signal } = {}) {
     error.code = 'WEATHER_NOT_READY'
     throw error
   }
+  let dailyForecast = null
+  if (includeForecast) {
+    if (
+      reading.forecast_model_status !== 'PROVIDER_MODEL_FORECAST'
+      || !Array.isArray(reading.daily_forecast)
+      || !reading.daily_forecast.length
+      || !reading.daily_forecast.every((day, index, days) => (
+        day
+        && isValidDate(day.date)
+        && (index === 0 || days[index - 1].date < day.date)
+        && ['temperature_2m_max', 'temperature_2m_min', 'precipitation_sum', 'precipitation_probability_max']
+          .every(field => day[field] === null || (Number.isFinite(day[field]) && day[field] >= 0))
+        && (day.precipitation_probability_max === null || day.precipitation_probability_max <= 100)
+      ))
+    ) {
+      throw new Error('The weather provider returned an invalid or incomplete daily forecast.')
+    }
+    dailyForecast = reading.daily_forecast
+  }
   return {
     temperatureC: reading.temperature_c,
     humidityPercent: reading.humidity_percent,
@@ -81,5 +106,8 @@ export async function fetchOnDemandWeather(location, { signal } = {}) {
     measurementUnits: reading.measurement_units || {},
     provenance: reading.provenance || null,
     canonicalRecord: reading.canonical_record || null,
+    dailyForecast,
+    dailyForecastUnits: reading.daily_forecast_units || {},
+    forecastModelStatus: includeForecast ? reading.forecast_model_status : null,
   }
 }

@@ -1,5 +1,6 @@
 import json
 import logging
+import tarfile
 from datetime import date, datetime, timezone
 from io import BytesIO
 from unittest.mock import Mock
@@ -13,11 +14,14 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.api import satellite
+import app.services.copernicus_service as copernicus_service
 from app.services.copernicus_service import (
     CATALOG_SEARCH_URL,
     TOKEN_URL,
     CopernicusAPIError,
     CopernicusConfigurationError,
+    CopernicusRateLimitError,
+    CopernicusSceneMismatchError,
     CopernicusSceneNotFoundError,
     CopernicusService,
     MAX_IMAGE_RESPONSE_BYTES,
@@ -60,6 +64,19 @@ def _geotiff(width: int, height: int) -> bytes:
     tags[33922] = (0.0, 0.0, 0.0, 20.0, 10.0, 0.0)
     tags[34735] = (1, 1, 0, 1)
     Image.new("RGB", (width, height), color=(1, 2, 3)).save(buffer, format="TIFF", tiffinfo=tags)
+    return buffer.getvalue()
+
+
+def _process_archive(tiles: list[dict], image: bytes = b"bounded-geotiff"):
+    buffer = BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        image_info = tarfile.TarInfo("default.tif")
+        image_info.size = len(image)
+        archive.addfile(image_info, BytesIO(image))
+        metadata = json.dumps({"tiles": tiles}).encode()
+        metadata_info = tarfile.TarInfo("userdata.json")
+        metadata_info.size = len(metadata)
+        archive.addfile(metadata_info, BytesIO(metadata))
     return buffer.getvalue()
 
 
@@ -546,6 +563,137 @@ def test_process_api_returns_only_bounded_geotiff_for_global_bbox() -> None:
     assert body["output"]["responses"][0]["format"]["type"] == "image/tiff"
 
 
+def test_sentinel1_process_request_filters_selected_acquisition_and_verifies_returned_tile():
+    acquisition = datetime(2026, 12, 8, 0, 39, 31, tzinfo=timezone.utc)
+    archive_bytes = _process_archive([{
+        "date": "2026-12-08T00:39:31.000Z",
+        "dataPath": "sentinel-source-path",
+        "shId": "provider-tile-id",
+    }])
+    process_response = Mock(spec=Response)
+    process_response.status_code = 200
+    process_response.ok = True
+    process_response.headers = {"Content-Type": "application/x-tar", "Content-Length": str(len(archive_bytes))}
+    process_response.iter_content.return_value = iter([archive_bytes])
+    session = Mock()
+    session.post.return_value = _response(
+        200, {"access_token": "mock-process-token", "expires_in": 3600},
+    )
+    session.request.return_value = process_response
+    client = CopernicusService(client_id="test-id", client_secret="test-secret", session=session)
+
+    image, source = client.get_sentinel1_scene_image(
+        acquisition_time=acquisition,
+        catalog_item_id="selected-scene-id",
+        instrument_mode="IW",
+        polarizations=["VV", "VH"],
+        orbit_state="ascending",
+        bbox=[77.58, 12.96, 77.60, 12.98],
+        width=256,
+        height=256,
+    )
+
+    assert image == b"bounded-geotiff"
+    assert source["acquisition_time"] == "2026-12-08T00:39:31Z"
+    assert source["source_tile_count"] == 1
+    assert source["source_tile_id"] == "provider-tile-id"
+    assert source["catalog_item_id_match_status"] == "UNVERIFIABLE"
+    request = session.request.call_args
+    assert request.kwargs["headers"]["Accept"] == "application/tar"
+    data = request.kwargs["json"]["input"]["data"][0]
+    assert data["type"] == "sentinel-1-grd"
+    assert data["dataFilter"]["acquisitionMode"] == "IW"
+    assert data["dataFilter"]["polarization"] == "DV"
+    assert data["dataFilter"]["orbitDirection"] == "ASCENDING"
+    assert data["dataFilter"]["timeRange"]["from"] == "2026-12-08T00:39:30Z"
+    assert data["dataFilter"]["timeRange"]["to"] == "2026-12-08T00:39:32Z"
+    assert "mosaicking: Mosaicking.TILE" in request.kwargs["json"]["evalscript"]
+    assert "Date.parse(tile.date) === expectedTime" in request.kwargs["json"]["evalscript"]
+    assert request.kwargs["json"]["output"]["responses"][1]["identifier"] == "userdata"
+
+
+@pytest.mark.parametrize(
+    "tiles",
+    [
+        [{"date": "2026-12-08T00:39:32Z"}],
+        [],
+        [{"date": "2026-12-08T00:39:31Z"}, {"date": "2026-12-08T00:39:31Z"}],
+    ],
+)
+def test_sentinel1_process_rejects_wrong_missing_or_ambiguous_source_tile(tiles):
+    archive_bytes = _process_archive(tiles)
+    process_response = Mock(spec=Response)
+    process_response.status_code = 200
+    process_response.ok = True
+    process_response.headers = {"Content-Type": "application/x-tar"}
+    process_response.iter_content.return_value = iter([archive_bytes])
+    session = Mock()
+    session.post.return_value = _response(
+        200, {"access_token": "mock-process-token", "expires_in": 3600},
+    )
+    session.request.return_value = process_response
+    client = CopernicusService(client_id="test-id", client_secret="test-secret", session=session)
+
+    with pytest.raises(CopernicusSceneMismatchError, match="imagery was discarded"):
+        client.get_sentinel1_scene_image(
+            acquisition_time=datetime(2026, 12, 8, 0, 39, 31, tzinfo=timezone.utc),
+            catalog_item_id="selected-scene-id",
+            instrument_mode="IW",
+            polarizations=["VV", "VH"],
+            orbit_state="ascending",
+            bbox=[77.58, 12.96, 77.60, 12.98],
+            width=256,
+            height=256,
+        )
+
+
+def test_sentinel1_process_data_path_matches_or_rejects_catalog_product_identifier():
+    selected_id = (
+        "S1D_IW_GRDH_1SDV_20261208T003931_20261208T003956_005806_00B2E5_FFDB_COG.SAFE"
+    )
+    expected_path = f"s3://sentinel-source/{selected_id.removesuffix('_COG.SAFE')}.SAFE"
+    assert copernicus_service._catalog_item_data_path_match(selected_id, expected_path) == "MATCHED"
+    other_path = "s3://sentinel-source/S1D_IW_GRDH_1SDV_20261208T003931_20261208T003956_005806_00B2E5_0000.SAFE"
+    assert copernicus_service._catalog_item_data_path_match(selected_id, other_path) == "MISMATCH"
+
+
+def test_sentinel1_process_rejects_different_product_path_even_when_time_matches():
+    selected_id = (
+        "S1D_IW_GRDH_1SDV_20261208T003931_20261208T003956_005806_00B2E5_FFDB_COG.SAFE"
+    )
+    other_path = (
+        "s3://sentinel-source/"
+        "S1D_IW_GRDH_1SDV_20261208T003931_20261208T003956_005806_00B2E5_0000.SAFE"
+    )
+    archive_bytes = _process_archive([{
+        "date": "2026-12-08T00:39:31Z",
+        "dataPath": other_path,
+    }])
+    process_response = Mock(spec=Response)
+    process_response.status_code = 200
+    process_response.ok = True
+    process_response.headers = {"Content-Type": "application/tar"}
+    process_response.iter_content.return_value = iter([archive_bytes])
+    session = Mock()
+    session.post.return_value = _response(
+        200, {"access_token": "mock-process-token", "expires_in": 3600},
+    )
+    session.request.return_value = process_response
+    client = CopernicusService(client_id="test-id", client_secret="test-secret", session=session)
+
+    with pytest.raises(CopernicusSceneMismatchError, match="source identifier"):
+        client.get_sentinel1_scene_image(
+            acquisition_time=datetime(2026, 12, 8, 0, 39, 31, tzinfo=timezone.utc),
+            catalog_item_id=selected_id,
+            instrument_mode="IW",
+            polarizations=["VV", "VH"],
+            orbit_state="ascending",
+            bbox=[77.58, 12.96, 77.60, 12.98],
+            width=256,
+            height=256,
+        )
+
+
 def test_process_api_rejects_large_or_invalid_bounding_boxes_before_request() -> None:
     session = Mock()
     client = CopernicusService(client_id="test-id", client_secret="test-secret", session=session)
@@ -1029,3 +1177,17 @@ def test_catalog_adapter_preserves_provider_scene_metadata(monkeypatch) -> None:
     assert feature["instruments"] == ["MSI"]
     assert feature["assets"] == {"visual": {"title": "Visual", "type": "image/tiff"}}
     assert session.request.call_args.kwargs["json"]["bbox"] == [20.49, 10.49, 20.51, 10.51]
+
+
+@pytest.mark.parametrize(
+    ("retry_after", "expected"),
+    [("45", 45), ("999999", 86_400), ("invalid", 60)],
+)
+def test_copernicus_429_preserves_a_bounded_retry_after(retry_after, expected):
+    response = Mock(spec=Response)
+    response.ok = False
+    response.status_code = 429
+    response.headers = {"Retry-After": retry_after}
+    with pytest.raises(CopernicusRateLimitError) as raised:
+        CopernicusService._raise_for_status(response, "test request")
+    assert raised.value.retry_after_seconds == expected

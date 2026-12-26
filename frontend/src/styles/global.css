@@ -52,6 +52,12 @@ select,.text-input{width:100%;padding:.55rem;border-radius:8px;border:1px solid 
 .formgrid{display:grid;grid-template-columns:1fr 1fr;gap:.8rem;}
 @media(max-width:640px){
   .formgrid{grid-template-columns:1fr;}
+  .formgrid>*{min-width:0;}
+  .kv{min-width:0;gap:.5rem;}
+  .kv>*{min-width:0;overflow-wrap:anywhere;}
+  .explain{overflow-wrap:anywhere;}
+  table{table-layout:fixed;}
+  th,td{overflow-wrap:anywhere;}
   .app-body{flex-direction:column;}
   .sidebar{width:100%;display:flex;overflow-x:auto;border-right:none;border-bottom:1px solid var(--border);}
   .navbar-inner{display:grid;grid-template-columns:minmax(0,1fr) auto auto;grid-template-areas:'brand user theme' 'status status status';gap:.35rem .5rem;padding:.55rem .65rem;}

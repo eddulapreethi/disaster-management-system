@@ -1,11 +1,14 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import WeatherCard from '../components/WeatherCard'
 import LocationCoverage from '../components/LocationCoverage'
 import EnvironmentalDataSummary from '../components/EnvironmentalDataSummary'
+import EnvironmentalEvidenceAssessment from '../components/EnvironmentalEvidenceAssessment'
 import SatelliteSceneCard from '../components/SatelliteSceneCard'
+import SatelliteObservationCard from '../components/SatelliteObservationCard'
 import RiverForecastCard from '../components/RiverForecastCard'
 import LocationSearchField from '../components/LocationSearchField'
 import { useSelectedLocation } from '../services/LocationContext'
+import { environmentalEvidenceForLocation } from '../services/environmentalEvidenceService'
 import { fetchPredictionReadiness } from '../services/predictionService'
 
 export default function RiskPrediction() {
@@ -14,6 +17,30 @@ export default function RiskPrediction() {
   const [readinessLoading, setReadinessLoading] = useState(true)
   const [readinessError, setReadinessError] = useState('')
   const [refreshVersion, setRefreshVersion] = useState(0)
+  const [evidence, setEvidence] = useState({
+    weather: { status: 'NOT_REQUESTED' },
+    river: { status: 'NOT_REQUESTED' },
+    satellite: { status: 'NOT_REQUESTED' },
+  })
+  const updateWeatherEvidence = useCallback(value => {
+    setEvidence(current => ({ ...current, weather: value }))
+  }, [])
+  const updateRiverEvidence = useCallback(value => {
+    setEvidence(current => ({ ...current, river: value }))
+  }, [])
+  const updateSatelliteEvidence = useCallback(value => {
+    setEvidence(current => ({ ...current, satellite: value }))
+  }, [])
+  const visibleEvidence = environmentalEvidenceForLocation(evidence, selectedLocation)
+
+  useEffect(() => {
+    const status = selectedLocation ? 'LOADING' : 'NOT_REQUESTED'
+    setEvidence({
+      weather: { status },
+      river: { status },
+      satellite: { status },
+    })
+  }, [selectedLocation?.latitude, selectedLocation?.longitude])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -43,7 +70,7 @@ export default function RiskPrediction() {
       <p className="sub">This page reports backend prediction readiness and shows weather and hydrology observations separately. It does not calculate a flood probability or issue warnings.</p>
       <div className="twocol">
         <div className="card">
-          <div className="sectitle">Inputs</div>
+          <div className="sectitle">Selected location</div>
           <LocationSearchField value={selectedLocation} onChange={location => {
             setSelectedLocation(location)
           }} label="Search for a city or place" />
@@ -70,9 +97,26 @@ export default function RiskPrediction() {
         </div>
 
         <div>
-          <RiverForecastCard location={selectedLocation} />
+          <div style={{ marginTop: '1rem' }}>
+            {selectedLocation
+              ? <WeatherCard location={selectedLocation} includeForecast onEvidenceChange={updateWeatherEvidence} />
+              : <div className="card explain">Select a place to view its current weather.</div>}
+          </div>
+          <div style={{ marginTop: '1rem' }}>
+            <RiverForecastCard location={selectedLocation} onEvidenceChange={updateRiverEvidence} />
+          </div>
+          <div style={{ marginTop: '1rem' }}>
+            <SatelliteObservationCard
+              key={selectedLocation ? `${selectedLocation.latitude}:${selectedLocation.longitude}` : 'no-location'}
+              location={selectedLocation}
+              onEvidenceChange={updateSatelliteEvidence}
+            />
+          </div>
+          <div style={{ marginTop: '1rem' }}>
+            <EnvironmentalEvidenceAssessment evidence={visibleEvidence} />
+          </div>
           <section className="card" aria-label="Flood prediction readiness">
-            <div className="sectitle">Flood prediction status</div>
+            <div className="sectitle">DisasterGuard ML flood prediction readiness</div>
             {readinessLoading && <p role="status">Checking model, feature, and training-data readiness…</p>}
             {readinessError && (
               <p className="error" role="alert">
@@ -84,7 +128,11 @@ export default function RiskPrediction() {
                 <p className={`pill ${readiness.prediction.status === 'READY' ? 'low' : 'med'}`} role="status">
                   Flood prediction: {readiness.prediction.status}
                 </p>
-                <p className="explain">{readiness.prediction.message}</p>
+                <p className="explain">
+                  {readiness.prediction.status === 'NOT_READY'
+                    ? 'Flood prediction is currently unavailable because the validated training and evaluation evidence is incomplete.'
+                    : readiness.prediction.message}
+                </p>
                 <p className="explain">No flood category or probability is calculated. Weather and hydrology observations remain separate from model readiness.</p>
                 <details>
                   <summary>Readiness components and blockers</summary>
@@ -126,11 +174,6 @@ export default function RiskPrediction() {
               </>
             )}
           </section>
-          <div style={{ marginTop: '1rem' }}>
-            {selectedLocation
-              ? <WeatherCard location={selectedLocation} />
-              : <div className="card explain">Select a place to view its current weather.</div>}
-          </div>
           <div style={{ marginTop: '1rem' }}>
             <EnvironmentalDataSummary location={selectedLocation} />
           </div>

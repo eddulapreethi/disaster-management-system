@@ -22,6 +22,9 @@ function endpointUrl(path) {
 
 function formatApiDetail(detail, fallback) {
   if (typeof detail === 'string' && detail.trim()) return detail
+  if (detail && typeof detail === 'object' && typeof detail.message === 'string' && detail.message.trim()) {
+    return detail.message
+  }
   if (Array.isArray(detail)) {
     const messages = detail
       .filter(item => item && typeof item === 'object' && typeof item.msg === 'string')

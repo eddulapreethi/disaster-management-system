@@ -192,6 +192,27 @@ def current_weather(
     return observation
 
 
+@router.get(
+    "/assessment",
+    summary="Current weather and a short weather forecast for a coordinate",
+    description=(
+        "Returns Open-Meteo model-derived current conditions and a seven-day weather forecast for the "
+        "requested coordinate. It does not calculate flood risk, probability, or warnings."
+    ),
+)
+def location_weather_assessment(
+    latitude: float = Query(ge=-90, le=90, allow_inf_nan=False),
+    longitude: float = Query(ge=-180, le=180, allow_inf_nan=False),
+    _user: User = Depends(get_current_user),
+):
+    try:
+        return fetch_location_weather(latitude, longitude, include_daily_forecast=True)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except RuntimeError as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+
+
 @router.get("/status")
 def weather_status(_user: User = Depends(get_current_user)):
     return get_weather_status()

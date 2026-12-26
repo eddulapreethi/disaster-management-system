@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
+import re
 import threading
 import time
+import tarfile
 from io import BytesIO
 from datetime import date, datetime, time as datetime_time, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import requests
@@ -59,8 +63,20 @@ class CopernicusAPIError(CopernicusError):
     """Copernicus returned an error or could not be reached."""
 
 
+class CopernicusRateLimitError(CopernicusAPIError):
+    """Copernicus returned HTTP 429 with a bounded retry delay."""
+
+    def __init__(self, retry_after_seconds: int):
+        super().__init__("Copernicus rate limit reached. Retry later.")
+        self.retry_after_seconds = retry_after_seconds
+
+
 class CopernicusSceneNotFoundError(CopernicusAPIError):
     """No usable Catalog scene matched the requested Sentinel-2 query."""
+
+
+class CopernicusSceneMismatchError(CopernicusAPIError):
+    """The Process API output did not match the selected Sentinel-1 acquisition."""
 
 
 class CopernicusService:
@@ -271,52 +287,159 @@ class CopernicusService:
             },
             "evalscript": evalscript,
         }
+        _, image = self._download_process_response(
+            request_body,
+            accept="image/tiff",
+            content_types=("image/tiff", "image/geotiff", "application/geotiff"),
+            response_label="GeoTIFF image",
+        )
+        return image
+
+    def get_sentinel1_scene_image(
+        self,
+        *,
+        acquisition_time: datetime,
+        catalog_item_id: str,
+        instrument_mode: str,
+        polarizations: list[str],
+        orbit_state: str,
+        bbox: tuple[float, float, float, float] | list[float],
+        width: int,
+        height: int,
+    ) -> tuple[bytes, dict[str, Any]]:
+        """Retrieve a narrowly filtered Sentinel-1 image and verify its returned tile time."""
+        if (
+            not isinstance(acquisition_time, datetime)
+            or acquisition_time.tzinfo is None
+            or acquisition_time.utcoffset() is None
+        ):
+            raise ValueError("Sentinel-1 acquisition time must include a timezone.")
+        expected_time = acquisition_time.astimezone(timezone.utc)
+        mode = instrument_mode.strip().upper() if isinstance(instrument_mode, str) else ""
+        if mode not in {"IW", "EW", "SM", "WV"}:
+            raise ValueError("Sentinel-1 instrument mode is unsupported or missing.")
+        polarization = _sentinel1_polarization(polarizations)
+        orbit = orbit_state.strip().upper() if isinstance(orbit_state, str) else ""
+        if orbit not in {"ASCENDING", "DESCENDING"}:
+            raise ValueError("Sentinel-1 orbit direction is unsupported or missing.")
+
+        search_bbox = _resolve_bbox(None, None, bbox)
+        if (
+            search_bbox[2] - search_bbox[0] > MAX_IMAGE_BBOX_SPAN_DEGREES
+            or search_bbox[3] - search_bbox[1] > MAX_IMAGE_BBOX_SPAN_DEGREES
+        ):
+            raise ValueError(
+                f"Process API bbox width and height must each be at most {MAX_IMAGE_BBOX_SPAN_DEGREES} degrees."
+            )
+        _validate_dimensions(width, height)
+        expected_iso = expected_time.isoformat().replace("+00:00", "Z")
+        request_body = {
+            "input": {
+                "bounds": {
+                    "bbox": search_bbox,
+                    "properties": {"crs": "http://www.opengis.net/def/crs/OGC/1.3/CRS84"},
+                },
+                "data": [{
+                    "type": COLLECTIONS["sentinel-1"],
+                    "dataFilter": {
+                        "timeRange": {
+                            "from": _iso_datetime(expected_time - timedelta(seconds=1), is_end=False),
+                            "to": _iso_datetime(expected_time + timedelta(seconds=1), is_end=True),
+                        },
+                        "acquisitionMode": mode,
+                        "polarization": polarization,
+                        "orbitDirection": orbit,
+                    },
+                }],
+            },
+            "output": {
+                "width": width,
+                "height": height,
+                "responses": [
+                    {"identifier": "default", "format": {"type": "image/tiff"}},
+                    {"identifier": "userdata", "format": {"type": "application/json"}},
+                ],
+            },
+            "evalscript": _sentinel1_scene_evalscript(expected_iso),
+        }
+        _, archive_bytes = self._download_process_response(
+            request_body,
+            accept="application/tar",
+            content_types=("application/tar", "application/x-tar", "application/octet-stream"),
+            response_label="scene-metadata archive",
+        )
+        return _parse_sentinel1_process_archive(
+            archive_bytes,
+            expected_time,
+            catalog_item_id=catalog_item_id,
+        )
+
+    def _download_process_response(
+        self,
+        request_body: dict[str, Any],
+        *,
+        accept: str,
+        content_types: tuple[str, ...],
+        response_label: str,
+    ) -> tuple[str, bytes]:
         response = self._authorized_request(
             "POST",
             PROCESS_URL,
             json=request_body,
-            accept="image/tiff",
+            accept=accept,
             stream=True,
         )
         content_type = response.headers.get("Content-Type", "").lower()
-        if not content_type.startswith(("image/tiff", "image/geotiff", "application/geotiff")):
+        if not content_type.startswith(content_types):
             response.close()
-            raise CopernicusAPIError("Copernicus Process API did not return a GeoTIFF image.")
+            if response_label == "GeoTIFF image":
+                raise CopernicusAPIError("Copernicus Process API did not return a GeoTIFF image.")
+            raise CopernicusAPIError(f"Copernicus Process API did not return the expected {response_label}.")
         content_length = response.headers.get("Content-Length")
         if content_length is not None:
             try:
                 declared_length = int(content_length)
             except (TypeError, ValueError):
                 response.close()
-                raise CopernicusAPIError("Copernicus Process API returned an invalid image length.") from None
+                message = (
+                    "Copernicus Process API returned an invalid image length."
+                    if response_label == "GeoTIFF image"
+                    else "Copernicus Process API returned an invalid response length."
+                )
+                raise CopernicusAPIError(message) from None
             if declared_length < 0 or declared_length > MAX_IMAGE_RESPONSE_BYTES:
                 response.close()
-                raise CopernicusAPIError("Copernicus Process API image exceeded the response size limit.")
-        image_chunks: list[bytes] = []
-        image_size = 0
+                raise CopernicusAPIError("Copernicus Process API response exceeded the size limit.")
+        chunks: list[bytes] = []
+        size = 0
         try:
             for chunk in response.iter_content(chunk_size=64 * 1024):
                 if not chunk:
                     continue
-                image_size += len(chunk)
-                if image_size > MAX_IMAGE_RESPONSE_BYTES:
-                    raise CopernicusAPIError("Copernicus Process API image exceeded the response size limit.")
-                image_chunks.append(chunk)
+                size += len(chunk)
+                if size > MAX_IMAGE_RESPONSE_BYTES:
+                    raise CopernicusAPIError("Copernicus Process API response exceeded the size limit.")
+                chunks.append(chunk)
         except RequestException as error:
             timeout_kind = _timeout_kind(error)
             if timeout_kind:
-                logger.warning("Copernicus image download %s.", timeout_kind.replace("_", " "))
+                logger.warning("Copernicus Process API download %s.", timeout_kind.replace("_", " "))
             else:
-                logger.warning("Copernicus image download failed (%s).", type(error).__name__)
+                logger.warning("Copernicus Process API download failed (%s).", type(error).__name__)
             raise CopernicusAPIError(
-                "Copernicus image download failed due to a network or timeout error "
+                "Copernicus Process API download failed due to a network or timeout error "
                 f"({timeout_kind or 'network_error'})."
             ) from None
         finally:
             response.close()
-        if not image_size:
-            raise CopernicusAPIError("Copernicus Process API returned an empty image.")
-        return b"".join(image_chunks)
+        if not size:
+            message = (
+                "Copernicus Process API returned an empty image."
+                if response_label == "GeoTIFF image"
+                else "Copernicus Process API returned an empty response."
+            )
+            raise CopernicusAPIError(message)
+        return content_type, b"".join(chunks)
 
     def retrieve_sentinel2_scene(
         self,
@@ -513,6 +636,8 @@ class CopernicusService:
                     "id", "collection", "geometry", "bbox", "assets",
                     "properties.datetime", "properties.eo:cloud_cover",
                     "properties.platform", "properties.instruments",
+                    "properties.sar:instrument_mode", "properties.sar:polarizations",
+                    "properties.sat:orbit_state", "properties.sat:relative_orbit",
                 ]
             },
         }
@@ -588,7 +713,7 @@ class CopernicusService:
         status_code = response.status_code
         logger.warning("%s returned HTTP %s.", operation, status_code)
         if status_code == 429:
-            raise CopernicusAPIError("Copernicus rate limit reached. Retry later.")
+            raise CopernicusRateLimitError(_retry_after_seconds(response.headers.get("Retry-After")))
         if status_code in {401, 403}:
             raise CopernicusAPIError("Copernicus rejected the OAuth client or its permissions.")
         raise CopernicusAPIError(f"Copernicus request failed with HTTP {status_code}.")
@@ -617,12 +742,32 @@ def get_satellite_image(**kwargs: Any) -> bytes:
     return service.get_satellite_image(**kwargs)
 
 
+def get_sentinel1_scene_image(**kwargs: Any) -> tuple[bytes, dict[str, Any]]:
+    return service.get_sentinel1_scene_image(**kwargs)
+
+
 def retrieve_sentinel2_scene(**kwargs: Any) -> dict[str, Any]:
     return service.retrieve_sentinel2_scene(**kwargs)
 
 
 def is_configured() -> bool:
     return service.is_configured()
+
+
+def _retry_after_seconds(value: str | None) -> int:
+    seconds = 60
+    if value:
+        try:
+            seconds = int(value)
+        except (TypeError, ValueError):
+            try:
+                retry_at = parsedate_to_datetime(value)
+                if retry_at.tzinfo is None:
+                    retry_at = retry_at.replace(tzinfo=timezone.utc)
+                seconds = math.ceil((retry_at - datetime.now(timezone.utc)).total_seconds())
+            except (TypeError, ValueError, OverflowError):
+                seconds = 60
+    return min(max(seconds, 1), 86_400)
 
 
 def _positive_timeout(value: float | str | None, fallback: float, setting: str) -> float:
@@ -723,6 +868,115 @@ def _parse_datetime(value: date | datetime | str, *, end_of_date: bool = False) 
     return parsed.astimezone(timezone.utc)
 
 
+def _sentinel1_polarization(polarizations: list[str]) -> str:
+    if not isinstance(polarizations, list):
+        raise ValueError("Sentinel-1 polarization metadata is missing.")
+    normalized = {value.strip().upper() for value in polarizations if isinstance(value, str)}
+    filters = {
+        frozenset({"VV", "VH"}): "DV",
+        frozenset({"HH", "HV"}): "DH",
+        frozenset({"VV"}): "VV",
+        frozenset({"VH"}): "VH",
+        frozenset({"HH"}): "HH",
+        frozenset({"HV"}): "HV",
+    }
+    try:
+        return filters[frozenset(normalized)]
+    except KeyError as error:
+        raise ValueError("Sentinel-1 polarization metadata is unsupported or ambiguous.") from error
+
+
+def _parse_sentinel1_process_archive(
+    archive_bytes: bytes,
+    expected_time: datetime,
+    *,
+    catalog_item_id: str,
+) -> tuple[bytes, dict[str, Any]]:
+    if not archive_bytes or len(archive_bytes) > MAX_IMAGE_RESPONSE_BYTES:
+        raise CopernicusAPIError("Copernicus Process API scene archive was empty or exceeded the size limit.")
+    try:
+        with tarfile.open(fileobj=BytesIO(archive_bytes), mode="r:*") as archive:
+            members = archive.getmembers()
+            files = [member for member in members if member.isfile()]
+            if len(members) > 8 or sum(member.size for member in files) > MAX_IMAGE_RESPONSE_BYTES:
+                raise CopernicusAPIError("Copernicus Process API scene archive exceeded its bounded contents limit.")
+
+            image_member = next(
+                (
+                    member for member in files
+                    if member.name.lower().endswith((".tif", ".tiff"))
+                ),
+                None,
+            )
+            json_members = [
+                member for member in files
+                if member.name.lower().rsplit("/", 1)[-1] == "userdata.json"
+            ]
+            if image_member is None or len(json_members) != 1:
+                raise CopernicusAPIError("Copernicus Process API scene archive omitted the image or scene metadata.")
+
+            image_stream = archive.extractfile(image_member)
+            metadata_stream = archive.extractfile(json_members[0])
+            if image_stream is None or metadata_stream is None:
+                raise CopernicusAPIError("Copernicus Process API scene archive was incomplete.")
+            image_bytes = image_stream.read(MAX_IMAGE_RESPONSE_BYTES + 1)
+            metadata_bytes = metadata_stream.read(64 * 1024 + 1)
+            if len(image_bytes) > MAX_IMAGE_RESPONSE_BYTES or len(metadata_bytes) > 64 * 1024:
+                raise CopernicusAPIError("Copernicus Process API scene archive member exceeded its size limit.")
+            if not image_bytes:
+                raise CopernicusAPIError("Copernicus Process API returned an empty scene image.")
+            metadata = json.loads(metadata_bytes)
+    except CopernicusAPIError:
+        raise
+    except (OSError, EOFError, tarfile.TarError, ValueError, json.JSONDecodeError):
+        raise CopernicusAPIError("Copernicus Process API scene archive was malformed.") from None
+
+    tiles = metadata.get("tiles") if isinstance(metadata, dict) else None
+    if not isinstance(tiles, list) or len(tiles) != 1 or not isinstance(tiles[0], dict):
+        raise CopernicusSceneMismatchError(
+            "Copernicus Process output did not resolve to exactly one Sentinel-1 acquisition tile; imagery was discarded."
+        )
+    tile = tiles[0]
+    source_time = tile.get("date")
+    try:
+        parsed_source_time = _parse_datetime(source_time) if isinstance(source_time, str) else None
+    except (TypeError, ValueError):
+        parsed_source_time = None
+    if parsed_source_time != expected_time.astimezone(timezone.utc):
+        raise CopernicusSceneMismatchError(
+            "Copernicus Process output acquisition time did not match the selected Catalog scene; imagery was discarded."
+        )
+    source_data_path = tile.get("dataPath") if isinstance(tile.get("dataPath"), str) else None
+    item_id_match_status = _catalog_item_data_path_match(catalog_item_id, source_data_path)
+    if item_id_match_status == "MISMATCH":
+        raise CopernicusSceneMismatchError(
+            "Copernicus Process output source identifier did not match the selected Catalog scene; imagery was discarded."
+        )
+    return image_bytes, {
+        "acquisition_time": parsed_source_time.isoformat().replace("+00:00", "Z"),
+        "source_tile_count": len(tiles),
+        "source_tile_id": tile.get("shId") if isinstance(tile.get("shId"), str) else None,
+        "source_data_path": source_data_path,
+        "catalog_item_id_match_status": item_id_match_status,
+    }
+
+
+def _catalog_item_data_path_match(catalog_item_id: str, data_path: str | None) -> str:
+    if not isinstance(catalog_item_id, str) or not catalog_item_id.strip() or not data_path:
+        return "UNVERIFIABLE"
+
+    def normalized_id(value: str) -> str:
+        return re.sub(r"(?:_COG)?\.SAFE$", "", value.strip(), flags=re.IGNORECASE).upper()
+
+    expected_id = normalized_id(catalog_item_id)
+    normalized_path = data_path.upper()
+    if expected_id and expected_id in normalized_path:
+        return "MATCHED"
+    if re.search(r"S1[A-Z]_[A-Z]{2}_[A-Z0-9]+_[A-Z0-9]+_\d{8}T\d{6}", normalized_path):
+        return "MISMATCH"
+    return "UNVERIFIABLE"
+
+
 def _validate_date_range(start_date: date | datetime | str, end_date: date | datetime | str) -> None:
     start, end = _parse_datetime(start_date), _parse_datetime(end_date, end_of_date=True)
     if start > end:
@@ -765,6 +1019,10 @@ def _public_feature(feature: dict[str, Any]) -> dict[str, Any]:
         "cloud_coverage": properties.get("eo:cloud_cover"),
         "platform": properties.get("platform"),
         "instruments": properties.get("instruments"),
+        "instrument_mode": properties.get("sar:instrument_mode"),
+        "polarizations": properties.get("sar:polarizations"),
+        "orbit_state": properties.get("sat:orbit_state"),
+        "relative_orbit": properties.get("sat:relative_orbit"),
         "bbox": feature.get("bbox"),
         "geometry": feature.get("geometry"),
         "assets": safe_assets,
@@ -782,4 +1040,35 @@ function setup() {
   return { input: [{ bands: [\"VV\", \"VH\"], units: \"LINEAR_POWER\" }], output: { bands: 2, sampleType: \"FLOAT32\" } };
 }
 function evaluatePixel(sample) { return [sample.VV, sample.VH]; }
+"""
+
+
+def _sentinel1_scene_evalscript(expected_acquisition_time: str) -> str:
+    expected_time_json = json.dumps(expected_acquisition_time)
+    return f"""//VERSION=3
+function setup() {{
+  return {{
+    input: [{{ bands: [\"VV\", \"VH\"], units: \"LINEAR_POWER\" }}],
+    mosaicking: Mosaicking.TILE,
+    output: {{ id: \"default\", bands: 2, sampleType: \"FLOAT32\" }}
+  }};
+}}
+function preProcessScenes(collections) {{
+  var expectedTime = Date.parse({expected_time_json});
+  collections.scenes.tiles = collections.scenes.tiles.filter(function(tile) {{
+    return Date.parse(tile.date) === expectedTime;
+  }});
+  return collections;
+}}
+function evaluatePixel(samples) {{
+  if (samples.length !== 1) return [0, 0];
+  return [samples[0].VV, samples[0].VH];
+}}
+function updateOutputMetadata(scenes, inputMetadata, outputMetadata) {{
+  outputMetadata.userData = {{
+    tiles: scenes.tiles.map(function(tile) {{
+      return {{ date: tile.date, dataPath: tile.dataPath, shId: tile.shId }};
+    }})
+  }};
+}}
 """
